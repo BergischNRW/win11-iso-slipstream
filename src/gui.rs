@@ -3,7 +3,7 @@
 use crate::catalog::{Kind, Offer};
 use crate::dism::{Edition, ImageInfo};
 use crate::job::{self, AnalyzeConfig, BuildConfig, DownloadConfig, Event, SearchConfig};
-use crate::system::human;
+use crate::system::{self, human};
 use crate::update;
 use eframe::egui::{
     self, Color32, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle, Theme,
@@ -580,7 +580,15 @@ impl App {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
         if self.work_dir.is_empty() {
-            self.work_dir = dir.join("ISO-Arbeitsordner").display().to_string();
+            // Neben der ISO – außer dort kann DISM nicht einbinden (OneDrive, Netzfreigabe)
+            let next_to_iso = dir.join("ISO-Arbeitsordner");
+            self.work_dir = if system::work_dir_problem(&next_to_iso).is_none() {
+                next_to_iso
+            } else {
+                system::default_work_dir()
+            }
+            .display()
+            .to_string();
         }
         // Ziel-ISO nur neu vorschlagen, wenn sie leer ist oder noch der alte Vorschlag drinsteht
         if self.output_iso.trim().is_empty() || self.output_iso == self.auto_output {
@@ -764,6 +772,11 @@ impl App {
         }
         if self.work_dir.trim().is_empty() {
             b.push("Arbeitsordner angeben".to_string());
+        } else if let Some(why) = system::work_dir_problem(Path::new(self.work_dir.trim())) {
+            b.push(format!(
+                "Arbeitsordner {why} – dort kann DISM nicht einbinden. Lokalen Ordner wählen, z. B. {}",
+                system::default_work_dir().display()
+            ));
         }
         b
     }

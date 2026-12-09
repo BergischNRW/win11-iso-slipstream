@@ -449,6 +449,84 @@ fn clear_readonly(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Ausweich-Arbeitsordner auf dem Systemlaufwerk, z. B. `C:\ISO-Arbeitsordner`.
+pub fn default_work_dir() -> PathBuf {
+    let drive = std::env::var("SystemDrive")
+        .ok()
+        .filter(|d| d.len() == 2 && d.ends_with(':'))
+        .unwrap_or_else(|| "C:".to_string());
+    PathBuf::from(format!("{drive}\\ISO-Arbeitsordner"))
+}
+
+/// Grund, warum `dir` als Arbeitsordner nicht taugt (`None` = in Ordnung).
+///
+/// DISM bindet install.wim per Dateisystemfilter in den Ordner `mount` ein. Das scheitert in Ordnern,
+/// die ein Cloud-Dienst verwaltet (OneDrive: „Zugriff verweigert“, 0x80070005) und auf Netzfreigaben.
+/// Zudem würde ein Cloud-Dienst die gut 20 GB Zwischendateien hochladen.
+pub fn work_dir_problem(dir: &Path) -> Option<String> {
+    let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if is_network_path(&dir) {
+        return Some("liegt auf einer Netzwerkfreigabe".to_string());
+    }
+    for var in ["OneDriveCommercial", "OneDriveConsumer", "OneDrive"] {
+        if let Some(root) = std::env::var_os(var).filter(|r| !r.is_empty())
+            && is_within(&dir, Path::new(&root))
+        {
+            return Some(format!(
+                "liegt im OneDrive-Ordner ({})",
+                Path::new(&root).display()
+            ));
+        }
+    }
+    if in_cloud_folder(&dir) {
+        return Some("liegt in einem Ordner, den ein Cloud-Dienst synchronisiert".to_string());
+    }
+    None
+}
+
+/// `\\server\freigabe\…` bzw. `\\?\UNC\…` – aber nicht `\\?\C:\…`.
+fn is_network_path(p: &Path) -> bool {
+    let s = p.to_string_lossy().replace('/', "\\");
+    let upper = s.to_uppercase();
+    if let Some(rest) = upper
+        .strip_prefix(r"\\?\")
+        .or_else(|| upper.strip_prefix(r"\\.\"))
+    {
+        return rest.starts_with(r"UNC\");
+    }
+    s.starts_with(r"\\")
+}
+
+/// `p` ist `root` selbst oder liegt darunter (Groß-/Kleinschreibung egal, wie unter Windows).
+fn is_within(p: &Path, root: &Path) -> bool {
+    let norm = |x: &Path| {
+        let s = x.to_string_lossy().replace('/', "\\").to_lowercase();
+        s.trim_end_matches('\\').to_string()
+    };
+    let (p, root) = (norm(p), norm(root));
+    !root.is_empty() && (p == root || p.starts_with(&format!("{root}\\")))
+}
+
+/// Der Ordner oder ein vorhandener übergeordneter Ordner trägt Attribute des Windows-Cloud-Filters
+/// (Platzhalter, „immer auf diesem Gerät behalten“ usw.) – so erkennt man auch andere Dienste als OneDrive.
+#[cfg(windows)]
+fn in_cloud_folder(dir: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const RECALL_ON_OPEN: u32 = 0x0004_0000;
+    const PINNED: u32 = 0x0008_0000;
+    const UNPINNED: u32 = 0x0010_0000;
+    const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    const CLOUD: u32 = RECALL_ON_OPEN | PINNED | UNPINNED | RECALL_ON_DATA_ACCESS;
+    dir.ancestors()
+        .filter_map(|a| fs::metadata(a).ok())
+        .any(|md| md.file_attributes() & CLOUD != 0)
+}
+
+#[cfg(not(windows))]
+fn in_cloud_folder(_dir: &Path) -> bool {
+    false
+}
+
 pub fn human(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut v = bytes as f64;
@@ -467,6 +545,38 @@ pub fn human(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_paths() {
+        assert!(is_network_path(Path::new(r"\\server\share\arbeit")));
+        assert!(is_network_path(Path::new(r"\\?\UNC\server\share")));
+        assert!(is_network_path(Path::new("//server/share")));
+        assert!(!is_network_path(Path::new(r"\\?\C:\arbeit")));
+        assert!(!is_network_path(Path::new(r"C:\arbeit")));
+    }
+
+    #[test]
+    fn within_root() {
+        let root = Path::new(r"C:\Users\x\OneDrive - Firma & Co. KG");
+        assert!(is_within(
+            Path::new(r"c:\users\x\onedrive - firma & co. kg\Desktop\a"),
+            root
+        ));
+        assert!(is_within(
+            Path::new(r"C:\Users\x\OneDrive - Firma & Co. KG"),
+            root
+        ));
+        assert!(is_within(
+            Path::new(r"C:\Users\x\OneDrive - Firma & Co. KG\"),
+            root
+        ));
+        assert!(!is_within(
+            Path::new(r"C:\Users\x\OneDrive - Firma & Co. KG2\a"),
+            root
+        ));
+        assert!(!is_within(Path::new(r"C:\ISO-Arbeitsordner"), root));
+        assert!(!is_within(Path::new(r"C:\a"), Path::new("")));
+    }
 
     /// Zerlegt eine Befehlszeile nach den Regeln von CommandLineToArgvW (für Argumente ab dem zweiten).
     fn split_windows(line: &str) -> Vec<String> {

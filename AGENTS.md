@@ -111,6 +111,9 @@ anderen Systemen sind nur Kompilieren, Tests und der CLI-Befehl `build-iso` sinn
 - `Mount-DiskImage`/`Get-DiskImage` scheitern mit „Falscher Parameter“ (0x80070057) bei ISOs auf Freigaben, die kein
   echtes SMB sind (z. B. Ordnerfreigaben von VMs), und bei komprimierten/verschlüsselten Dateien. Dann kopiert
   `analyze` die ISO als `quelle.iso` in den Arbeitsordner, bindet die Kopie ein und löscht sie danach.
+- `dism /Mount-Image` scheitert, wenn der Mount-Ordner in OneDrive liegt (0x80070005 „Zugriff verweigert“, Export
+  davor klappt noch) oder auf einer Netzfreigabe (0xc1420134). `system::work_dir_problem` prüft das vor `analyze`
+  und `build`; die GUI schlägt dann `system::default_work_dir()` vor. `&` im Pfad ist unkritisch (geprüft).
 - PowerShell 5.1 gibt ohne `[Console]::OutputEncoding = UTF8` die OEM-Codepage aus, dann werden Umlaute zu U+FFFD.
 - Jedes Update in einem eigenen Ordner einspielen. Bei der Checkpoint-Suche im gemeinsamen Ordner scheitert DISM an
   MSU-Dateien über 4 GiB (0x80070057).

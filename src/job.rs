@@ -199,6 +199,7 @@ fn analyze(ctx: &JobCtx, cfg: &AnalyzeConfig) -> Result<String> {
     if !cfg.source_iso.is_file() {
         bail!("Quell-ISO {} nicht gefunden", cfg.source_iso.display());
     }
+    check_work_dir(&cfg.work_dir)?;
     let work = WorkDir::new(&cfg.work_dir);
     prepare_work_dir(ctx, &work, &cfg.source_iso)?;
     ctx.open_log(&work.root.join("protokoll.log"));
@@ -330,6 +331,19 @@ fn prepare_work_dir(ctx: &JobCtx, work: &WorkDir, source_iso: &Path) -> Result<(
     system::remove_dir_force(&work.updates)?;
     fs::create_dir_all(&work.iso)?;
     fs::create_dir_all(&work.mount)?;
+    Ok(())
+}
+
+/// Bricht ab, wenn DISM im Arbeitsordner nicht einbinden kann (OneDrive, Netzfreigabe …).
+fn check_work_dir(dir: &Path) -> Result<()> {
+    if let Some(why) = system::work_dir_problem(dir) {
+        bail!(
+            "Der Arbeitsordner {} {why}. Dort kann DISM das Abbild nicht einbinden. Bitte einen Ordner auf \
+             einem lokalen Laufwerk außerhalb von OneDrive wählen, z. B. {}",
+            dir.display(),
+            system::default_work_dir().display()
+        );
+    }
     Ok(())
 }
 
@@ -607,6 +621,7 @@ fn build(ctx: &JobCtx, cfg: &BuildConfig) -> Result<String> {
 }
 
 fn validate(cfg: &BuildConfig, work: &WorkDir) -> Result<()> {
+    check_work_dir(&cfg.work_dir)?;
     if cfg.keep_indexes.is_empty() {
         bail!("Bitte mindestens eine Edition auswählen");
     }

@@ -50,6 +50,13 @@ Windows SmartScreen beim ersten Start warnen. Prüfsumme kontrollieren:
 Der Arbeitsordner darf leer oder neu sein. Bereits vorhandene Ordner leert das Tool nur, wenn sie die Markierungsdatei
 `.win11-iso-slipstream` enthalten, also von einem früheren Lauf stammen. Nach einem Lauf muss die ISO erneut eingelesen werden.
 
+Der Arbeitsordner muss auf einem **lokalen Laufwerk außerhalb von OneDrive** liegen: In OneDrive-Ordnern (auch
+Desktop und Dokumente, wenn OneDrive sie sichert) verweigert DISM das Einbinden mit „Zugriff verweigert“
+(0x80070005), auf Netzwerkfreigaben mit Fehler 0xc1420134. Das Tool lehnt solche Ordner deshalb vor dem Einlesen ab
+und schlägt in diesem Fall `C:\ISO-Arbeitsordner` vor. Erkannt werden Netzwerkpfade (`\\server\…`), die
+OneDrive-Ordner aus den Umgebungsvariablen `OneDrive*` und Ordner mit Attributen des Windows-Cloud-Filters (andere
+Cloud-Dienste). Über einen Laufwerksbuchstaben verbundene Netzlaufwerke erkennt es nicht.
+
 Protokolle: `protokoll.log` (Programm) und `dism.log` (DISM) im Arbeitsordner.
 
 Ist ein Knopf ausgegraut, steht beim Überfahren und daneben, was noch fehlt.
