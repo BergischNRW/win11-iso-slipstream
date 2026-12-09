@@ -1,0 +1,137 @@
+# Win11 ISO Slipstream
+
+*Windows tool (Rust/egui) that slipstreams updates (.msu/.cab) and .NET 3.5 into Windows 11 ISOs, removes unneeded editions and writes a bootable ISO – no ADK required. Documentation in German.*
+
+Grafisches Werkzeug, das eine Windows-11-ISO auf den aktuellen Stand bringt und verkleinert:
+
+- **Updates integrieren**: beliebig viele `.msu`- und `.cab`-Dateien auf einmal, Reihenfolge in der Liste festlegbar
+- **.NET Framework 3.5** direkt aus `sources\sxs` der ISO aktivieren
+- **Editionen auswählen**: nicht benötigte Indexe werden entfernt
+- **install.esd → install.wim** wird automatisch umgewandelt
+- **Aufräumen**: Komponentenbereinigung mit `/ResetBase` und abschließender Neu-Export der WIM (entfernt ersetzte Dateien)
+- **Eigener ISO-Writer** (bootfähig für BIOS und UEFI, UDF 1.02). Das Windows ADK bzw. `oscdimg.exe` wird nicht benötigt.
+
+Die Schritte entsprechen den Befehlen aus
+[woshub.com – Add Updates into Windows Image](https://woshub.com/add-updates-into-windows-image/),
+hier automatisiert und mit grafischer Oberfläche.
+
+## Voraussetzungen
+
+| | |
+|---|---|
+| Betriebssystem | Windows 10/11 (DISM ist Bestandteil von Windows) |
+| Rechte | Administrator (das Programm fordert sie beim Start an) |
+| Speicherplatz | ca. das Dreifache der ISO-Größe im Arbeitsordner |
+| Unterstützte ISOs | Windows 11 (install.wim oder install.esd; geteilte install.swm nicht) |
+
+## Bedienung
+
+1. **Quell-ISO** wählen (oder ins Fenster ziehen). Arbeitsordner und Ziel-ISO werden vorbelegt.
+2. **ISO einlesen**: Die ISO wird eingebunden, ihr Inhalt in `<Arbeitsordner>\iso` kopiert und die Editionen angezeigt.
+3. **Editionen** anhaken, die erhalten bleiben sollen.
+4. **Updates** hinzufügen (Schaltfläche oder Drag & Drop) und mit ▲/▼ sortieren:
+   Servicing Stack Update (SSU) vor dem kumulativen Update; bei Checkpoint-Updates zuerst das Checkpoint-Update.
+5. **Optionen** prüfen und **ISO aktualisieren** starten.
+
+Der Arbeitsordner darf leer oder neu sein. Bereits vorhandene Ordner leert das Tool nur, wenn sie die Markierungsdatei
+`.win11-iso-slipstream` enthalten, also von einem früheren Lauf stammen. Nach einem Lauf muss die ISO erneut eingelesen werden.
+
+Protokolle: `protokoll.log` (Programm) und `dism.log` (DISM) im Arbeitsordner.
+
+**Praxis-Hinweise**
+- Den Rechner während eines Laufs nicht in den Standby schicken. Im Test blieb `/Unmount-Image /Commit` nach
+  einem Standby dauerhaft hängen. Abhilfe: Programm beenden, dann in einer Admin-Konsole
+  `dism /Unmount-Image /MountDir:<Arbeitsordner>\mount /Discard` und `dism /Cleanup-Mountpoints` ausführen
+  und den Lauf neu starten.
+- Virenscanner und Windows-Suche greifen auf den eingebundenen Mount-Ordner zu und bremsen DISM. Es ist hilfreich,
+  den Arbeitsordner (mit Freigabe der IT) vom Echtzeitschutz und von der Indizierung auszunehmen.
+- Bei Windows 11 ab 24H2 mit Checkpoint-Updates das Checkpoint-Update **vor** dem aktuellen kumulativen Update
+  in die Liste stellen. Das Tool spielt jede Datei einzeln aus einem eigenen Ordner ein, weil DISM sonst beim
+  Durchsuchen des Ordners an MSU-Dateien über 4 GiB scheitert (`0x80070057`, „file too big“).
+
+## Ablauf intern
+
+| Schritt | Befehl |
+|---|---|
+| ISO einbinden | `Mount-DiskImage` (PowerShell), Inhalt kopieren, `Dismount-DiskImage` |
+| Editionen lesen | `dism /Get-WimInfo /WimFile:…` |
+| Editionen behalten / ESD → WIM | `dism /Export-Image /SourceImageFile:install.(esd\|wim) /SourceIndex:n /DestinationImageFile:install_neu.wim /Compress:max /CheckIntegrity` |
+| Je Edition einbinden | `dism /Mount-Image /ImageFile:install.wim /Index:n /MountDir:…` |
+| OS-Updates | `dism /Image:… /Add-Package /PackagePath:…` (je Datei, in Listenreihenfolge) |
+| Aufräumen | `dism /Image:… /Cleanup-Image /StartComponentCleanup /ResetBase` |
+| .NET 3.5 | `dism /Image:… /Enable-Feature /FeatureName:NetFx3 /All /LimitAccess /Source:…\sources\sxs` |
+| .NET-Updates | `dism /Image:… /Add-Package /PackagePath:…` (Dateien mit `-ndp` im Namen) |
+| Speichern | `dism /Unmount-Image /MountDir:… /Commit` (bei Fehler `/Discard`) |
+| Verkleinern | alle Indexe erneut per `/Export-Image` in eine neue install.wim |
+| ISO schreiben | eigener Writer (siehe unten) |
+
+Die Reihenfolge folgt Microsofts Anleitung „Update Windows installation media with Dynamic Update“:
+OS-Updates → Bereinigung → .NET 3.5 → .NET-Updates. .NET 3.5 hinterlässt im Offline-Image ausstehende
+Vorgänge, danach scheitert jede Bereinigung mit `0x800f0806` (im Test bestätigt). .NET-Updates erkennt das
+Tool am Dateinamen (`-ndp`, z. B. `…-x64-ndp481_….msu`) und spielt sie automatisch nach .NET 3.5 ein.
+Meldet die Bereinigung trotzdem `0x800f0806`, wird das wie in Microsofts Beispielskript nur als Warnung
+protokolliert. Updates, die für eine Edition nicht zutreffen (`0x800f081e`), werden protokolliert und übersprungen.
+Nach jedem eingespielten Update vergleicht das Tool die Paketliste des Images (`dism /Get-Packages`) mit dem Stand
+davor und protokolliert neue, geänderte und entfernte Pakete (höchstens 20 Zeilen, Rest als Anzahl). Bleibt die Liste
+unverändert, erscheint ein Hinweis: DISM meldet auch dann „erfolgreich“, wenn ein Update bereits enthalten oder laut
+Update-Metadaten nicht zutreffend ist. Kann die Paketliste nicht gelesen werden, gibt es nur eine Warnung, der Lauf geht weiter.
+
+## ISO-Writer
+
+`src/iso.rs` erzeugt dasselbe Layout wie `oscdimg -m -o -u2 -udfver102` mit BIOS- und UEFI-Boot-Eintrag:
+ISO 9660 nur als Brücke (README.TXT), alle Dateien im UDF-1.02-Dateisystem (auch Dateien > 4 GB),
+El Torito mit `boot\etfsboot.com` (BIOS) und `efi\microsoft\boot\efisys.bin` (UEFI). Optional
+lässt sich `efisys_noprompt.bin` verwenden, dann startet UEFI ohne „Press any key to boot from CD or DVD“.
+
+Für Tests auf dem Mac lässt sich der Writer auch ohne Oberfläche aufrufen:
+
+```bash
+win11-iso-slipstream build-iso <Quellordner> <Ziel.iso> --label CPBA_X64FRE_DE-DE_DV9
+```
+
+(Unter Windows ist die Konsolenausgabe des GUI-Programms nicht sichtbar.)
+
+## Bauen
+
+Entwicklung auf dem Mac, Ziel ist Windows (x86-64):
+
+```bash
+rustup target add x86_64-pc-windows-gnu
+brew install mingw-w64
+cargo build --release --target x86_64-pc-windows-gnu
+```
+
+Ergebnis: `target/x86_64-pc-windows-gnu/release/win11-iso-slipstream.exe`. Die Datei ist eigenständig, eine Installation ist nicht nötig.
+Unter Windows selbst genügt `cargo build --release`.
+
+Tests: `cargo test`. Dazu gehört ein Rundlauf-Test, der eine ISO schreibt und mit einem eigenen UDF-Leser zurückliest.
+
+## Teststand
+
+| Bereich | Stand |
+|---|---|
+| ISO-Writer | Win11-26H2-ISO (DE) neu gebaut: unter macOS und Windows als UDF eingebunden, alle 1067 Dateien bitgleich; Boot in QEMU (BIOS, UEFI, UEFI ohne Tastendruck) bis zum Windows-Setup |
+| DISM-Ablauf | Windows 11 (ARM64) mit x64-Image, Edition Pro: kumulatives Update 26300.9457 → 26300.9974, .NET 3.5, .NET 4.8.1-Rollup, Bereinigung und neue ISO fehlerfrei; Ergebnis per Paketliste gegengeprüft |
+| Noch offen | Windows-Installation von einer erzeugten ISO bis zum Desktop; Oberfläche (GUI) unter Windows; Lauf auf x64-Hardware |
+
+## Quellen
+
+- woshub.com: [Add Updates into Windows Image](https://woshub.com/add-updates-into-windows-image/) (Befehlsfolge DISM)
+- Microsoft Learn: DISM Image Management / Operating System Package Servicing Command-Line Options
+- Microsoft Learn: [Update Windows installation media with Dynamic Update](https://learn.microsoft.com/en-us/windows/deployment/update/media-dynamic-update)
+  (Reihenfolge OS-Updates → Bereinigung → .NET, Umgang mit `0x800F0806`; Stand der Seite 04.08.2026, abgerufen 08.12.2026)
+- ECMA-167 3rd Edition (Volume and File Structure), OSTA UDF 1.02
+- ECMA-119 (ISO 9660), El Torito Bootable CD-ROM Format Specification 1.0
+- Struktur der Original-Microsoft-ISO (Bootkatalog: BIOS 8 Sektoren, UEFI 1 Sektor), selbst ausgelesen
+
+## Lizenz und Hinweise
+
+Lizenziert unter der [Apache License 2.0](LICENSE). Nutzung auf eigene Gefahr: Vor dem produktiven Einsatz eine
+erzeugte ISO testweise installieren.
+
+Microsoft, Windows und DISM sind Marken der Microsoft Corporation. Dieses Projekt steht in keiner Verbindung zu
+Microsoft. Updates und ISOs werden nicht mitgeliefert, sie stammen aus den offiziellen Quellen des Nutzers.
+
+---
+
+Mit Unterstützung von KI erstellt.

@@ -1,0 +1,5 @@
+/target
+*.iso
+.DS_Store
+# interne Notizen, nicht veröffentlichen
+/CLAUDE.md

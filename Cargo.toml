@@ -1,0 +1,21 @@
+[package]
+name = "win11-iso-slipstream"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Win11 ISO Slipstream: Updates (.msu/.cab) und .NET 3.5 in Windows-11-ISOs integrieren, Editionen entfernen, bootfähige ISO bauen"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+eframe = "0.38.0"
+rfd = "0.18.0"
+
+[build-dependencies]
+embed-manifest = "1.5.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

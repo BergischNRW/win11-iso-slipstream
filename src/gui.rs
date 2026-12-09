@@ -1,0 +1,501 @@
+//! Oberfläche (egui/eframe).
+
+use crate::dism::Edition;
+use crate::job::{self, AnalyzeConfig, BuildConfig, Event};
+use crate::system::human;
+use eframe::egui;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, channel};
+
+const TITLE: &str = "Win11 ISO Slipstream";
+
+pub fn run() -> anyhow::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(TITLE)
+            .with_inner_size([1000.0, 800.0])
+            .with_min_inner_size([760.0, 560.0])
+            .with_drag_and_drop(true),
+        ..Default::default()
+    };
+    eframe::run_native(TITLE, options, Box::new(|_cc| Ok(Box::new(App::default()))))
+        .map_err(|e| anyhow::anyhow!("Oberfläche konnte nicht gestartet werden: {e}"))
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Phase {
+    Idle,
+    Analyzing,
+    Building,
+}
+
+struct App {
+    source_iso: String,
+    work_dir: String,
+    output_iso: String,
+    label: String,
+
+    image_file: String,
+    editions: Vec<(Edition, bool)>,
+    /// Arbeitsordner passt zu den angezeigten Editionen
+    analyzed: bool,
+
+    updates: Vec<PathBuf>,
+    netfx3: bool,
+    cleanup: bool,
+    efi_noprompt: bool,
+
+    phase: Phase,
+    rx: Option<Receiver<Event>>,
+    cancel: Arc<AtomicBool>,
+    log: Vec<String>,
+    step: String,
+    progress: Option<f32>,
+    result: Option<Result<String, String>>,
+}
+
+impl Default for App {
+    fn default() -> Self {
+        App {
+            source_iso: String::new(),
+            work_dir: String::new(),
+            output_iso: String::new(),
+            label: String::new(),
+            image_file: String::new(),
+            editions: Vec::new(),
+            analyzed: false,
+            updates: Vec::new(),
+            netfx3: true,
+            cleanup: true,
+            efi_noprompt: false,
+            phase: Phase::Idle,
+            rx: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            log: Vec::new(),
+            step: String::new(),
+            progress: None,
+            result: None,
+        }
+    }
+}
+
+impl App {
+    fn busy(&self) -> bool {
+        self.phase != Phase::Idle
+    }
+
+    fn set_source(&mut self, path: PathBuf) {
+        self.source_iso = path.display().to_string();
+        self.analyzed = false;
+        self.editions.clear();
+        let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if self.work_dir.is_empty() {
+            self.work_dir = dir.join("ISO-Arbeitsordner").display().to_string();
+        }
+        if self.output_iso.is_empty() {
+            self.output_iso = dir
+                .join(format!("{stem}_aktualisiert.iso"))
+                .display()
+                .to_string();
+        }
+    }
+
+    fn add_updates(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        for p in paths {
+            let ext = p
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            if (ext == "msu" || ext == "cab") && !self.updates.contains(&p) {
+                self.updates.push(p);
+            }
+        }
+    }
+
+    fn start(&mut self, ctx: &egui::Context, analyze: bool) {
+        let (tx, rx) = channel();
+        self.rx = Some(rx);
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.log.clear();
+        self.result = None;
+        self.progress = None;
+        self.step.clear();
+        let c = ctx.clone();
+        let repaint: Box<dyn Fn() + Send + Sync> = Box::new(move || c.request_repaint());
+        if analyze {
+            self.phase = Phase::Analyzing;
+            self.analyzed = false;
+            self.editions.clear();
+            let cfg = AnalyzeConfig {
+                source_iso: PathBuf::from(self.source_iso.trim()),
+                work_dir: PathBuf::from(self.work_dir.trim()),
+            };
+            job::spawn_analyze(cfg, tx, self.cancel.clone(), repaint);
+        } else {
+            self.phase = Phase::Building;
+            let cfg = BuildConfig {
+                source_iso: PathBuf::from(self.source_iso.trim()),
+                work_dir: PathBuf::from(self.work_dir.trim()),
+                output_iso: PathBuf::from(self.output_iso.trim()),
+                label: self.label.trim().to_string(),
+                keep_indexes: self
+                    .editions
+                    .iter()
+                    .filter(|(_, on)| *on)
+                    .map(|(e, _)| e.index)
+                    .collect(),
+                updates: self.updates.clone(),
+                netfx3: self.netfx3,
+                cleanup: self.cleanup,
+                efi_noprompt: self.efi_noprompt,
+            };
+            // Der Arbeitsordner wird verändert – danach muss neu eingelesen werden.
+            self.analyzed = false;
+            job::spawn_build(cfg, tx, self.cancel.clone(), repaint);
+        }
+    }
+
+    fn poll(&mut self) {
+        let Some(rx) = &self.rx else { return };
+        let mut finished = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                Event::Log(l) => self.log.push(l),
+                Event::Step(s) => {
+                    self.step = s;
+                    self.progress = None;
+                }
+                Event::Progress(p) => self.progress = p,
+                Event::Analyzed(a) => {
+                    self.label = a.label;
+                    self.image_file = a.image_file;
+                    self.editions = a.editions.into_iter().map(|e| (e, false)).collect();
+                    self.analyzed = true;
+                }
+                Event::Finished(r) => {
+                    self.result = Some(r);
+                    finished = true;
+                }
+            }
+        }
+        if finished {
+            self.phase = Phase::Idle;
+            self.rx = None;
+            self.progress = None;
+        }
+    }
+
+    fn can_build(&self) -> Option<&'static str> {
+        if !self.analyzed {
+            Some("Zuerst die ISO einlesen")
+        } else if !self.editions.iter().any(|(_, on)| *on) {
+            Some("Mindestens eine Edition auswählen")
+        } else if self.output_iso.trim().is_empty() {
+            Some("Ziel-ISO angeben")
+        } else {
+            None
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &ui.ctx().clone();
+        self.poll();
+
+        // Drag & Drop: .iso als Quelle, .msu/.cab als Updates
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        });
+        if !dropped.is_empty() && !self.busy() {
+            for p in &dropped {
+                if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("iso")) {
+                    self.set_source(p.clone());
+                }
+            }
+            self.add_updates(dropped);
+        }
+
+        egui::Panel::bottom("log")
+            .resizable(true)
+            .default_size(240.0)
+            .min_size(120.0)
+            .show(ui, |ui| self.log_panel(ui));
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.heading(TITLE);
+                if !cfg!(windows) {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(200, 120, 0),
+                        "Hinweis: DISM gibt es nur unter Windows – Einlesen und Aktualisieren funktionieren nur dort.",
+                    );
+                }
+                ui.add_space(6.0);
+                let busy = self.busy();
+                ui.add_enabled_ui(!busy, |ui| {
+                    self.section_source(ui, ctx);
+                    ui.add_space(8.0);
+                    self.section_editions(ui);
+                    ui.add_space(8.0);
+                    self.section_updates(ui);
+                    ui.add_space(8.0);
+                    self.section_options(ui);
+                });
+                ui.add_space(10.0);
+                self.section_actions(ui, ctx);
+            });
+        });
+    }
+}
+
+impl App {
+    fn section_source(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.group(|ui| {
+            ui.strong("1. Quelle und Ziel");
+            egui::Grid::new("paths")
+                .num_columns(3)
+                .spacing([8.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Quell-ISO:");
+                    let before = self.source_iso.clone();
+                    ui.add(egui::TextEdit::singleline(&mut self.source_iso).desired_width(560.0));
+                    if self.source_iso != before {
+                        self.analyzed = false;
+                        self.editions.clear();
+                    }
+                    if ui.button("Durchsuchen …").clicked()
+                        && let Some(p) = rfd::FileDialog::new()
+                            .add_filter("ISO-Abbild", &["iso"])
+                            .pick_file()
+                    {
+                        self.set_source(p);
+                    }
+                    ui.end_row();
+
+                    ui.label("Arbeitsordner:");
+                    ui.add(egui::TextEdit::singleline(&mut self.work_dir).desired_width(560.0));
+                    if ui.button("Wählen …").clicked()
+                        && let Some(p) = rfd::FileDialog::new().pick_folder()
+                    {
+                        self.work_dir = p.display().to_string();
+                        self.analyzed = false;
+                    }
+                    ui.end_row();
+
+                    ui.label("Ziel-ISO:");
+                    ui.add(egui::TextEdit::singleline(&mut self.output_iso).desired_width(560.0));
+                    if ui.button("Speichern unter …").clicked()
+                        && let Some(p) = rfd::FileDialog::new()
+                            .add_filter("ISO-Abbild", &["iso"])
+                            .save_file()
+                    {
+                        self.output_iso = p.display().to_string();
+                    }
+                    ui.end_row();
+                });
+            ui.label(
+                egui::RichText::new(
+                    "Der Arbeitsordner braucht etwa das Dreifache der ISO-Größe an freiem Platz \
+                     (ISO-Inhalt, eingebundenes Image, Exporte).",
+                )
+                .small()
+                .weak(),
+            );
+            ui.horizontal(|ui| {
+                let ready = !self.source_iso.trim().is_empty() && !self.work_dir.trim().is_empty();
+                if ui
+                    .add_enabled(ready, egui::Button::new("ISO einlesen"))
+                    .clicked()
+                {
+                    self.start(ctx, true);
+                }
+                if self.analyzed {
+                    ui.label(format!("✔ {} eingelesen", self.image_file));
+                }
+            });
+        });
+    }
+
+    fn section_editions(&mut self, ui: &mut egui::Ui) {
+        ui.group(|ui| {
+            ui.strong("2. Editionen behalten");
+            if self.editions.is_empty() {
+                ui.label(egui::RichText::new("Erscheint nach dem Einlesen der ISO.").weak());
+                return;
+            }
+            ui.horizontal(|ui| {
+                if ui.small_button("Alle").clicked() {
+                    self.editions.iter_mut().for_each(|(_, on)| *on = true);
+                }
+                if ui.small_button("Keine").clicked() {
+                    self.editions.iter_mut().for_each(|(_, on)| *on = false);
+                }
+                let n = self.editions.iter().filter(|(_, on)| *on).count();
+                ui.label(format!(
+                    "{n} von {} ausgewählt – nicht ausgewählte Editionen werden entfernt",
+                    self.editions.len()
+                ));
+            });
+            egui::Grid::new("editions")
+                .num_columns(3)
+                .striped(true)
+                .spacing([12.0, 4.0])
+                .show(ui, |ui| {
+                    for (e, on) in &mut self.editions {
+                        ui.checkbox(on, format!("Index {}", e.index));
+                        ui.label(&e.name);
+                        ui.label(egui::RichText::new(&e.size).weak());
+                        ui.end_row();
+                    }
+                });
+            if self.image_file.eq_ignore_ascii_case("install.esd") {
+                ui.label("install.esd wird beim Start automatisch in install.wim umgewandelt.");
+            }
+        });
+    }
+
+    fn section_updates(&mut self, ui: &mut egui::Ui) {
+        ui.group(|ui| {
+            ui.strong("3. Updates (.msu / .cab)");
+            ui.horizontal(|ui| {
+                if ui.button("Updates hinzufügen …").clicked()
+                    && let Some(files) = rfd::FileDialog::new().add_filter("Windows-Update", &["msu", "cab"]).pick_files() {
+                        self.add_updates(files);
+                    }
+                if ui.add_enabled(!self.updates.is_empty(), egui::Button::new("Alle entfernen")).clicked() {
+                    self.updates.clear();
+                }
+                ui.label(egui::RichText::new("oder Dateien ins Fenster ziehen").weak());
+            });
+            let mut action: Option<(usize, i32)> = None;
+            egui::Grid::new("updates").num_columns(4).striped(true).spacing([8.0, 4.0]).show(ui, |ui| {
+                let n = self.updates.len();
+                for (i, p) in self.updates.iter().enumerate() {
+                    ui.label(format!("{}.", i + 1));
+                    let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                    ui.label(name).on_hover_text(p.display().to_string());
+                    let size = std::fs::metadata(p).map(|m| human(m.len())).unwrap_or_else(|_| "fehlt".into());
+                    ui.label(egui::RichText::new(size).weak());
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(i > 0, egui::Button::new("▲").small()).clicked() {
+                            action = Some((i, -1));
+                        }
+                        if ui.add_enabled(i + 1 < n, egui::Button::new("▼").small()).clicked() {
+                            action = Some((i, 1));
+                        }
+                        if ui.add(egui::Button::new("✖").small()).on_hover_text("Entfernen").clicked() {
+                            action = Some((i, 0));
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+            match action {
+                Some((i, 0)) => {
+                    self.updates.remove(i);
+                }
+                Some((i, d)) => self.updates.swap(i, (i as i32 + d) as usize),
+                None => {}
+            }
+            ui.label(
+                egui::RichText::new(
+                    "Reihenfolge = Installationsreihenfolge: Servicing Stack (SSU) vor dem kumulativen Update; \
+                     bei Checkpoint-Updates zuerst das Checkpoint-Update. .NET-Updates (Dateiname mit „-ndp“) \
+                     werden automatisch erst nach Bereinigung und .NET-3.5-Aktivierung eingespielt.",
+                )
+                .small()
+                .weak(),
+            );
+        });
+    }
+
+    fn section_options(&mut self, ui: &mut egui::Ui) {
+        ui.group(|ui| {
+            ui.strong("4. Optionen");
+            ui.checkbox(&mut self.netfx3, ".NET Framework 3.5 aktivieren (Quelle: sources\\sxs der ISO)");
+            ui.checkbox(&mut self.cleanup, "Komponentenbereinigung mit /ResetBase (kleiner, Updates danach nicht deinstallierbar)");
+            ui.checkbox(&mut self.efi_noprompt, "UEFI-Start ohne „Press any key to boot from CD or DVD“ (efisys_noprompt.bin)");
+            ui.horizontal(|ui| {
+                ui.label("Datenträgerbezeichnung:");
+                ui.add(egui::TextEdit::singleline(&mut self.label).desired_width(260.0).char_limit(32));
+            });
+        });
+    }
+
+    fn section_actions(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.horizontal(|ui| {
+            if self.busy() {
+                let cancelling = self.cancel.load(Ordering::Relaxed);
+                let text = if cancelling { "Wird abgebrochen …" } else { "Abbrechen" };
+                if ui.add_enabled(!cancelling, egui::Button::new(text)).clicked() {
+                    self.cancel.store(true, Ordering::Relaxed);
+                }
+                ui.label("Abbruch greift zwischen zwei Schritten; eine laufende DISM-Aktion wird zu Ende geführt.");
+            } else {
+                let blocker = self.can_build();
+                let button = egui::Button::new(egui::RichText::new("▶  ISO aktualisieren").strong()).min_size([200.0, 32.0].into());
+                let resp = ui.add_enabled(blocker.is_none(), button);
+                if let Some(b) = blocker {
+                    resp.on_disabled_hover_text(b);
+                } else if resp.clicked() {
+                    self.start(ctx, false);
+                }
+            }
+        });
+    }
+
+    fn log_panel(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        if self.busy() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(&self.step);
+            });
+            let bar = match self.progress {
+                Some(p) => egui::ProgressBar::new(p).show_percentage(),
+                None => egui::ProgressBar::new(0.0).animate(true),
+            };
+            ui.add(bar);
+        } else if let Some(r) = &self.result {
+            match r {
+                Ok(msg) => {
+                    ui.colored_label(egui::Color32::from_rgb(40, 150, 60), format!("✔ {msg}"))
+                }
+                Err(e) => ui.colored_label(egui::Color32::from_rgb(200, 50, 50), format!("✖ {e}")),
+            };
+        }
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Protokoll").strong());
+            if ui.small_button("Kopieren").clicked() {
+                ui.ctx().copy_text(self.log.join("\n"));
+            }
+            if !self.work_dir.trim().is_empty() {
+                ui.label(
+                    egui::RichText::new("(auch in protokoll.log und dism.log im Arbeitsordner)")
+                        .small()
+                        .weak(),
+                );
+            }
+        });
+        egui::ScrollArea::vertical()
+            .stick_to_bottom(true)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for l in &self.log {
+                    ui.label(egui::RichText::new(l).monospace().size(12.0));
+                }
+            });
+    }
+}
