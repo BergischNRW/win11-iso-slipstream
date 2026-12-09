@@ -55,7 +55,7 @@ fn dism_run(
         arg("LogPath", &log_dir.join("dism.log")),
     ];
     all.extend(args);
-    system::run(ctx, "dism.exe", &all, log_output)
+    system::run(ctx, &system::system_exe("dism.exe"), &all, log_output)
 }
 
 fn check(out: &system::Output, what: &str) -> Result<()> {

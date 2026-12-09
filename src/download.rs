@@ -243,7 +243,7 @@ pub fn fetch_file(
                 format!("\"{}\"", target.display()),
                 format!("\"{}\"", file.url),
             ];
-            system::run_killable(ctx, "curl.exe", &args)?
+            system::run_killable(ctx, &system::system_exe("curl.exe"), &args)?
         }
     };
     if out.code != 0 {

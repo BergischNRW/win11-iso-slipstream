@@ -21,6 +21,26 @@ pub fn ensure_windows() -> Result<()> {
     }
 }
 
+/// Voller Pfad eines Windows-Systemprogramms (relativ zu `%SystemRoot%\System32`).
+///
+/// Wichtig, weil das Programm mit Administratorrechten läuft: Bei einem bloßen Namen wie
+/// `dism.exe` durchsucht Windows zuerst den Ordner der laufenden exe. Eine dort abgelegte fremde
+/// Datei gleichen Namens würde sonst mit Adminrechten gestartet.
+pub fn system_exe(rel: &str) -> String {
+    let root = std::env::var_os("SystemRoot")
+        .filter(|r| !r.is_empty())
+        .map_or_else(
+            || std::path::PathBuf::from(r"C:\Windows"),
+            std::path::PathBuf::from,
+        );
+    root.join("System32").join(rel).display().to_string()
+}
+
+/// PowerShell 5.1 (Bestandteil von Windows).
+pub fn powershell_exe() -> String {
+    system_exe(r"WindowsPowerShell\v1.0\powershell.exe")
+}
+
 /// Startet ein Programm, streamt die Ausgabe ins Protokoll und liefert Exit-Code und Zeilen.
 ///
 /// `raw` sind fertig gequotete Argumente (Windows: unverändert an die Kommandozeile),
@@ -192,14 +212,14 @@ fn parse_percent(line: &str) -> Option<f32> {
 /// (nach den Windows-Regeln gequotet) und steht Zeile für Zeile lesbar im Protokoll.
 pub fn powershell(ctx: &JobCtx, script: &str) -> Result<Output> {
     let args = powershell_args(ctx, script);
-    exec(ctx, "powershell.exe", &args, true)
+    exec(ctx, &powershell_exe(), &args, true)
 }
 
 /// Wie [`powershell`], aber bei „Abbrechen“ wird PowerShell beendet und die Ausgabe nicht
 /// zeilenweise protokolliert. Nur für Abrufe und Prüfsummen – nie für ISO-Einbinden oder DISM.
 pub fn powershell_killable(ctx: &JobCtx, script: &str) -> Result<Output> {
     let args = powershell_args(ctx, script);
-    exec_killable(ctx, "powershell.exe", &args)
+    exec_killable(ctx, &powershell_exe(), &args)
 }
 
 fn powershell_args(ctx: &JobCtx, script: &str) -> [String; 6] {
@@ -212,9 +232,10 @@ fn powershell_args(ctx: &JobCtx, script: &str) -> [String; 6] {
          $ErrorActionPreference = 'Stop'\n\
          {script}"
     );
-    ctx.log(
-        "> powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command <Skript>:",
-    );
+    ctx.log(format!(
+        "> {} -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command <Skript>:",
+        powershell_exe()
+    ));
     for l in script.lines().filter(|l| !l.trim().is_empty()) {
         ctx.log(format!("    | {l}"));
     }
