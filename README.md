@@ -120,6 +120,8 @@ Tests: `cargo test`. Dazu gehört ein Rundlauf-Test, der eine ISO schreibt und m
 `.github/workflows/build.yml` läuft bei jedem Push auf `main`, bei Pull Requests und von Hand: Formatierung,
 Tests, Clippy (Windows-Ziel, Warnungen = Fehler) und Release-Build mit Rust 1.100.1 und MinGW unter Ubuntu.
 Die .exe samt Prüfsumme liegt danach als Artefakt am Lauf.
+Abhängigkeiten und Build-Ergebnisse werden zwischengespeichert (`actions/cache`, Schlüssel: Rust-Version +
+`Cargo.lock`). Releases über ein Tag bauen ohne Cache von Grund auf neu.
 
 Neue Version veröffentlichen:
 
