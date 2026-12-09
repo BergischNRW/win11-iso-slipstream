@@ -13,6 +13,7 @@ rfd = "0.18.0"
 
 [build-dependencies]
 embed-manifest = "1.5.1"
+embed-resource = "3.0.12"
 
 [profile.release]
 opt-level = 3

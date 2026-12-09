@@ -7,12 +7,15 @@
 //! win11-iso-slipstream build-iso <Quellordner> <Ziel.iso> [--label NAME] [--efi-noprompt]
 //! win11-iso-slipstream run --iso <Quell.iso> --work <Arbeitsordner> [--out <Ziel.iso> --keep 1,6
 //!                     [--update <Datei>]... [--netfx3] [--cleanup] [--efi-noprompt] [--label NAME]]
+//! win11-iso-slipstream search --iso <Quell.iso> --work <Arbeitsordner> [--download]
 //! ```
 //!
 //! `run` ohne `--keep` liest die ISO nur ein und listet die Editionen. Unter Windows ist die
 //! Konsolenausgabe des GUI-Programms nicht sichtbar; das Protokoll steht in `protokoll.log`.
 
+mod catalog;
 mod dism;
+mod download;
 mod gui;
 mod iso;
 mod job;
@@ -26,6 +29,7 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("build-iso") => cli_build_iso(&args[1..]),
         Some("run") => cli_run(&args[1..]),
+        Some("search") => cli_search(&args[1..]),
         Some(other) => Err(anyhow::anyhow!("Unbekannter Befehl: {other}")),
         None => gui::run(),
     };
@@ -118,6 +122,7 @@ fn cli_run(args: &[String]) -> anyhow::Result<()> {
             Box::new(|| {}),
         )
     })?
+    .0
     .ok_or_else(|| anyhow::anyhow!("Einlesen lieferte keine Editionen"))?;
     println!("Editionen in {}:", analysis.image_file);
     for e in &analysis.editions {
@@ -151,25 +156,97 @@ fn cli_run(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Liest die ISO ein, sucht passende Updates im Katalog und lädt sie optional herunter.
+fn cli_search(args: &[String]) -> anyhow::Result<()> {
+    let (mut iso_path, mut work, mut download) = (None, None, false);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--iso" => iso_path = it.next().map(PathBuf::from),
+            "--work" => work = it.next().map(PathBuf::from),
+            "--download" => download = true,
+            other => anyhow::bail!("Unbekannte Option: {other}"),
+        }
+    }
+    let (Some(source_iso), Some(work_dir)) = (iso_path, work) else {
+        anyhow::bail!("--iso und --work sind erforderlich");
+    };
+    let (analysis, _) = run_job(|tx, cancel| {
+        job::spawn_analyze(
+            job::AnalyzeConfig {
+                source_iso,
+                work_dir: work_dir.clone(),
+            },
+            tx,
+            cancel,
+            Box::new(|| {}),
+        )
+    })?;
+    let image = analysis
+        .and_then(|a| a.image)
+        .ok_or_else(|| anyhow::anyhow!("Windows-Build der ISO unbekannt"))?;
+    let (_, offers) = run_job(|tx, cancel| {
+        job::spawn_search(
+            job::SearchConfig {
+                work_dir: work_dir.clone(),
+                image,
+            },
+            tx,
+            cancel,
+            Box::new(|| {}),
+        )
+    })?;
+    let wanted: Vec<_> = offers
+        .into_iter()
+        .filter(|o| o.newer != Some(false))
+        .collect();
+    if download && !wanted.is_empty() {
+        run_job(|tx, cancel| {
+            job::spawn_download(
+                job::DownloadConfig {
+                    work_dir,
+                    offers: wanted,
+                },
+                tx,
+                cancel,
+                Box::new(|| {}),
+            )
+        })?;
+    }
+    Ok(())
+}
+
 /// Startet einen Job, gibt das Protokoll aus und wartet auf das Ende.
 fn run_job(
     start: impl FnOnce(
         std::sync::mpsc::Sender<job::Event>,
         std::sync::Arc<std::sync::atomic::AtomicBool>,
     ),
-) -> anyhow::Result<Option<job::Analysis>> {
+) -> anyhow::Result<(Option<job::Analysis>, Vec<catalog::Offer>)> {
     let (tx, rx) = std::sync::mpsc::channel();
     start(tx, Default::default());
     let mut analysis = None;
+    let mut found = Vec::new();
     for ev in rx {
         match ev {
             job::Event::Log(l) => println!("{l}"),
             job::Event::Analyzed(a) => analysis = Some(a),
             job::Event::Finished(Ok(msg)) => {
                 println!("{msg}");
-                return Ok(analysis);
+                return Ok((analysis, found));
             }
             job::Event::Finished(Err(e)) => anyhow::bail!(e),
+            job::Event::Searched(offers) => {
+                for o in &offers {
+                    println!("ANGEBOT {} | {} | {}", o.kb, o.title, o.size);
+                }
+                found = offers;
+            }
+            job::Event::Downloaded(files) => {
+                for f in &files {
+                    println!("DATEI {}", f.display());
+                }
+            }
             job::Event::Step(_) | job::Event::Progress(_) => {}
         }
     }

@@ -7,6 +7,8 @@
 Grafisches Werkzeug, das eine Windows-11-ISO auf den aktuellen Stand bringt und verkleinert:
 
 - **Updates integrieren**: beliebig viele `.msu`- und `.cab`-Dateien auf einmal, Reihenfolge in der Liste festlegbar
+- **Updates suchen**: das neueste kumulative Update und .NET-Update passend zu Build und Architektur der ISO im
+  Microsoft Update Catalog finden, auswählen und herunterladen (mit aria2, Prüfsumme wird kontrolliert)
 - **.NET Framework 3.5** direkt aus `sources\sxs` der ISO aktivieren
 - **Editionen auswählen**: nicht benötigte Indexe werden entfernt
 - **install.esd → install.wim** wird automatisch umgewandelt
@@ -38,7 +40,8 @@ Windows SmartScreen beim ersten Start warnen. Prüfsumme kontrollieren:
 1. **Quell-ISO** wählen (oder ins Fenster ziehen). Arbeitsordner und Ziel-ISO werden vorbelegt.
 2. **ISO einlesen**: Die ISO wird eingebunden, ihr Inhalt in `<Arbeitsordner>\iso` kopiert und die Editionen angezeigt.
 3. **Editionen** anhaken, die erhalten bleiben sollen.
-4. **Updates** hinzufügen (Schaltfläche oder Drag & Drop) und mit ▲/▼ sortieren:
+4. **Updates** suchen lassen („Updates im Microsoft Update Catalog suchen“, Auswahl anhaken, „Ausgewählte
+   herunterladen und hinzufügen“) und/oder eigene Dateien hinzufügen (Schaltfläche oder Drag & Drop), mit ▲/▼ sortieren:
    Servicing Stack Update (SSU) vor dem kumulativen Update; bei Checkpoint-Updates zuerst das Checkpoint-Update.
 5. **Optionen** prüfen und **ISO aktualisieren** starten.
 
@@ -46,6 +49,24 @@ Der Arbeitsordner darf leer oder neu sein. Bereits vorhandene Ordner leert das T
 `.win11-iso-slipstream` enthalten, also von einem früheren Lauf stammen. Nach einem Lauf muss die ISO erneut eingelesen werden.
 
 Protokolle: `protokoll.log` (Programm) und `dism.log` (DISM) im Arbeitsordner.
+
+Ist ein Knopf ausgegraut, steht beim Überfahren und daneben, was noch fehlt.
+
+**Update-Suche**
+- Quelle ist der [Microsoft Update Catalog](https://www.catalog.update.microsoft.com). Er hat keine offizielle
+  Schnittstelle; das Tool wertet die Suchseite aus. Ändert Microsoft den Seitenaufbau, kann die Suche ausfallen –
+  Updates lassen sich dann weiterhin von Hand hinzufügen.
+- Angeboten wird je Art nur das neueste Update (ohne Vorschau-Updates). Ist das kumulative Update nicht neuer als der
+  Stand der ISO, ist es nicht vorausgewählt. Nötige Checkpoint-Updates (ab 24H2) kommen automatisch mit und stehen
+  in der Liste vor dem kumulativen Update.
+- Downloads landen in `<Arbeitsordner>\downloads` und bleiben dort für weitere Läufe. Jede Datei wird per SHA-1
+  gegen die Angabe des Katalogs geprüft; nur `https`-Adressen von Microsoft-Servern werden akzeptiert.
+- Für schnelle Downloads lädt das Tool beim ersten Mal [aria2](https://github.com/aria2/aria2) 1.37.0 (GPL-2.0)
+  vom offiziellen GitHub-Release nach `%LOCALAPPDATA%\win11-iso-slipstream\tools`. Die ZIP-Datei und `aria2c.exe`
+  werden per SHA-256 geprüft (Wert identisch mit dem winget-Manifest von Microsoft). aria2 wird nicht mit diesem
+  Projekt verteilt. Ist aria2 nicht verfügbar, lädt das Tool mit `curl.exe` aus Windows (eine Verbindung).
+- HTTP-Abrufe laufen über PowerShell bzw. Windows-Komponenten, damit Proxy- und Zertifikatseinstellungen von
+  Windows gelten.
 
 **Praxis-Hinweise**
 - Den Rechner während eines Laufs nicht in den Standby schicken. Im Test blieb `/Unmount-Image /Commit` nach
@@ -141,6 +162,9 @@ Neue Version veröffentlichen:
 
 - woshub.com: [Add Updates into Windows Image](https://woshub.com/add-updates-into-windows-image/) (Befehlsfolge DISM)
 - Microsoft Learn: DISM Image Management / Operating System Package Servicing Command-Line Options
+- Microsoft Update Catalog: Aufbau von `Search.aspx` und `DownloadDialog.aspx`, selbst ausgelesen (Stand 09.12.2026)
+- aria2 1.37.0: [GitHub-Release](https://github.com/aria2/aria2/releases/tag/release-1.37.0); SHA-256 der ZIP-Datei
+  abgeglichen mit [winget-pkgs `aria2.aria2` 1.37.0](https://github.com/microsoft/winget-pkgs/tree/master/manifests/a/aria2/aria2/1.37.0) (abgerufen 09.12.2026)
 - Microsoft Learn: [Update Windows installation media with Dynamic Update](https://learn.microsoft.com/en-us/windows/deployment/update/media-dynamic-update)
   (Reihenfolge OS-Updates → Bereinigung → .NET, Umgang mit `0x800F0806`; Stand der Seite 04.08.2026, abgerufen 08.12.2026)
 - ECMA-167 3rd Edition (Volume and File Structure), OSTA UDF 1.02

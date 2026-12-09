@@ -1,6 +1,8 @@
 //! Ablaufsteuerung: ISO einlesen und ISO aktualisieren (läuft in einem Hintergrund-Thread).
 
-use crate::dism::{self, Edition, PackageResult};
+use crate::catalog::{self, Offer};
+use crate::dism::{self, Edition, ImageInfo, PackageResult};
+use crate::download;
 use crate::iso;
 use crate::system::{self, human};
 use anyhow::{Context, Result, bail};
@@ -20,6 +22,10 @@ pub enum Event {
     Step(String),
     Progress(Option<f32>),
     Analyzed(Analysis),
+    /// Ergebnis der Update-Suche
+    Searched(Vec<Offer>),
+    /// Heruntergeladene Dateien in Installationsreihenfolge
+    Downloaded(Vec<PathBuf>),
     Finished(Result<String, String>),
 }
 
@@ -27,11 +33,23 @@ pub struct Analysis {
     pub label: String,
     pub image_file: String,
     pub editions: Vec<Edition>,
+    /// Version/Architektur (aus der ersten Edition); `None`, wenn nicht lesbar
+    pub image: Option<ImageInfo>,
 }
 
 pub struct AnalyzeConfig {
     pub source_iso: PathBuf,
     pub work_dir: PathBuf,
+}
+
+pub struct SearchConfig {
+    pub work_dir: PathBuf,
+    pub image: ImageInfo,
+}
+
+pub struct DownloadConfig {
+    pub work_dir: PathBuf,
+    pub offers: Vec<Offer>,
 }
 
 pub struct BuildConfig {
@@ -84,6 +102,10 @@ impl JobCtx {
         (self.repaint)();
     }
 
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
     pub fn check_cancel(&self) -> Result<()> {
         if self.cancel.load(Ordering::Relaxed) {
             bail!("Vom Benutzer abgebrochen");
@@ -128,6 +150,8 @@ struct WorkDir {
     iso: PathBuf,
     mount: PathBuf,
     updates: PathBuf,
+    /// Heruntergeladene Updates (bleiben über Läufe hinweg erhalten)
+    downloads: PathBuf,
 }
 
 impl WorkDir {
@@ -137,6 +161,7 @@ impl WorkDir {
             iso: root.join("iso"),
             mount: root.join("mount"),
             updates: root.join("updates"),
+            downloads: root.join("downloads"),
         }
     }
 }
@@ -186,11 +211,24 @@ fn analyze(ctx: &JobCtx, cfg: &AnalyzeConfig) -> Result<String> {
     for e in &editions {
         ctx.log(format!("  Index {}: {}", e.index, e.name));
     }
+    let image_info = match dism::get_image_info(ctx, &image, editions[0].index, &work.root) {
+        Ok(i) => {
+            ctx.log(format!("Windows-Build: {}", i.display()));
+            Some(i)
+        }
+        Err(e) => {
+            ctx.log(format!(
+                "Warnung: Version nicht lesbar ({e:#}) – Update-Suche nicht möglich"
+            ));
+            None
+        }
+    };
     let n = editions.len();
     ctx.send(Event::Analyzed(Analysis {
         label,
         image_file: image_file.clone(),
         editions,
+        image: image_info,
     }));
     Ok(format!("{image_file} mit {n} Edition(en) eingelesen"))
 }
@@ -250,6 +288,110 @@ fn find_install_image(iso_dir: &Path) -> Result<(PathBuf, bool)> {
         bail!("Geteilte Images (install.swm) werden nicht unterstützt");
     }
     bail!("Weder sources\\install.wim noch sources\\install.esd gefunden")
+}
+
+// ---------------------------------------------------------------------------
+// Updates suchen und herunterladen
+// ---------------------------------------------------------------------------
+
+fn prepared(work_dir: &Path) -> Result<WorkDir> {
+    let work = WorkDir::new(work_dir);
+    if !work.root.join(MARKER).exists() {
+        bail!("Arbeitsordner ist nicht vorbereitet – bitte zuerst „ISO einlesen“");
+    }
+    Ok(work)
+}
+
+pub fn spawn_search(
+    cfg: SearchConfig,
+    tx: Sender<Event>,
+    cancel: Arc<AtomicBool>,
+    repaint: Box<dyn Fn() + Send + Sync>,
+) {
+    spawn(tx, cancel, repaint, move |ctx| search(ctx, &cfg));
+}
+
+fn search(ctx: &JobCtx, cfg: &SearchConfig) -> Result<String> {
+    system::ensure_windows()?;
+    let work = prepared(&cfg.work_dir)?;
+    ctx.open_log(&work.root.join("protokoll.log"));
+    ctx.step(format!(
+        "Updates für Windows-Build {} suchen",
+        cfg.image.display()
+    ));
+    let offers = catalog::search(ctx, &cfg.image, &work.downloads.join(".katalog"))?;
+    for o in &offers {
+        let state = match o.newer {
+            Some(true) => "neuer als die ISO",
+            Some(false) => "nicht neuer als die ISO",
+            None => "Stand nicht vergleichbar",
+        };
+        ctx.log(format!("  {} – {} ({state})", o.title, human(o.size)));
+    }
+    for (kind, name) in [
+        (catalog::Kind::Cumulative, "kumulatives Update"),
+        (catalog::Kind::DotNet, ".NET-Update"),
+    ] {
+        if !offers.iter().any(|o| o.kind == kind) {
+            ctx.log(format!("Hinweis: Kein passendes {name} gefunden"));
+        }
+    }
+    let n = offers.len();
+    ctx.send(Event::Searched(offers));
+    Ok(if n == 0 {
+        "Keine passenden Updates im Katalog gefunden".to_string()
+    } else {
+        format!("{n} Update(s) gefunden")
+    })
+}
+
+pub fn spawn_download(
+    cfg: DownloadConfig,
+    tx: Sender<Event>,
+    cancel: Arc<AtomicBool>,
+    repaint: Box<dyn Fn() + Send + Sync>,
+) {
+    spawn(tx, cancel, repaint, move |ctx| download_offers(ctx, &cfg));
+}
+
+fn download_offers(ctx: &JobCtx, cfg: &DownloadConfig) -> Result<String> {
+    system::ensure_windows()?;
+    let work = prepared(&cfg.work_dir)?;
+    ctx.open_log(&work.root.join("protokoll.log"));
+    if cfg.offers.is_empty() {
+        bail!("Kein Update ausgewählt");
+    }
+    // Erst alle Adressen holen, damit ein Fehler früh auffällt.
+    let mut plan = Vec::new();
+    for o in &cfg.offers {
+        ctx.check_cancel()?;
+        ctx.step(format!("Download-Adressen für {} abrufen", o.kb));
+        let files = catalog::files_of(ctx, o, &work.downloads.join(".katalog"))?;
+        for f in &files {
+            ctx.log(format!("  {} → {}", o.kb, f.file_name));
+        }
+        plan.extend(files);
+    }
+    let aria2 = download::ensure_aria2(ctx);
+    let mut done = Vec::new();
+    for (n, f) in plan.iter().enumerate() {
+        ctx.check_cancel()?;
+        ctx.step(format!(
+            "Herunterladen {}/{} – {}",
+            n + 1,
+            plan.len(),
+            f.file_name
+        ));
+        let path = download::fetch_file(ctx, f, &work.downloads, aria2.as_deref())?;
+        // Sofort melden, damit bei einem späteren Fehler die fertigen Dateien schon in der Liste stehen
+        ctx.send(Event::Downloaded(vec![path.clone()]));
+        done.push(path);
+    }
+    let n = done.len();
+    Ok(format!(
+        "{n} Datei(en) in {} bereit und zur Update-Liste hinzugefügt",
+        work.downloads.display()
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -412,6 +554,13 @@ fn validate(cfg: &BuildConfig, work: &WorkDir) -> Result<()> {
     }
     if cfg.output_iso.exists() {
         bail!("Ziel-ISO {} existiert bereits", cfg.output_iso.display());
+    }
+    match cfg.output_iso.parent() {
+        Some(p) if p.as_os_str().is_empty() || p.is_dir() => {}
+        _ => bail!(
+            "Der Ordner für die Ziel-ISO {} existiert nicht",
+            cfg.output_iso.display()
+        ),
     }
     Ok(())
 }

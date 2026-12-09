@@ -1,7 +1,8 @@
 //! Oberfläche (egui/eframe).
 
-use crate::dism::Edition;
-use crate::job::{self, AnalyzeConfig, BuildConfig, Event};
+use crate::catalog::{Kind, Offer};
+use crate::dism::{Edition, ImageInfo};
+use crate::job::{self, AnalyzeConfig, BuildConfig, DownloadConfig, Event, SearchConfig};
 use crate::system::human;
 use eframe::egui;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,10 @@ pub fn run() -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png"))
+                    .unwrap_or_default(),
+            )
             .with_inner_size([1000.0, 800.0])
             .with_min_inner_size([760.0, 560.0])
             .with_drag_and_drop(true),
@@ -28,6 +33,8 @@ pub fn run() -> anyhow::Result<()> {
 enum Phase {
     Idle,
     Analyzing,
+    Searching,
+    Downloading,
     Building,
 }
 
@@ -41,6 +48,12 @@ struct App {
     editions: Vec<(Edition, bool)>,
     /// Arbeitsordner passt zu den angezeigten Editionen
     analyzed: bool,
+    /// Version/Architektur der eingelesenen ISO
+    image_info: Option<ImageInfo>,
+    /// Gefundene Updates aus dem Katalog (mit Auswahl)
+    offers: Vec<(Offer, bool)>,
+    /// Suche wurde ausgeführt (auch wenn nichts gefunden wurde)
+    searched: bool,
 
     updates: Vec<PathBuf>,
     netfx3: bool,
@@ -66,6 +79,9 @@ impl Default for App {
             image_file: String::new(),
             editions: Vec::new(),
             analyzed: false,
+            image_info: None,
+            offers: Vec::new(),
+            searched: false,
             updates: Vec::new(),
             netfx3: true,
             cleanup: true,
@@ -86,10 +102,17 @@ impl App {
         self.phase != Phase::Idle
     }
 
-    fn set_source(&mut self, path: PathBuf) {
-        self.source_iso = path.display().to_string();
+    fn reset_analysis(&mut self) {
         self.analyzed = false;
         self.editions.clear();
+        self.image_info = None;
+        self.offers.clear();
+        self.searched = false;
+    }
+
+    fn set_source(&mut self, path: PathBuf) {
+        self.source_iso = path.display().to_string();
+        self.reset_analysis();
         let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
         let stem = path
             .file_stem()
@@ -119,19 +142,10 @@ impl App {
     }
 
     fn start(&mut self, ctx: &egui::Context, analyze: bool) {
-        let (tx, rx) = channel();
-        self.rx = Some(rx);
-        self.cancel = Arc::new(AtomicBool::new(false));
-        self.log.clear();
-        self.result = None;
-        self.progress = None;
-        self.step.clear();
-        let c = ctx.clone();
-        let repaint: Box<dyn Fn() + Send + Sync> = Box::new(move || c.request_repaint());
+        let (tx, repaint) = self.prepare_job(ctx);
         if analyze {
             self.phase = Phase::Analyzing;
-            self.analyzed = false;
-            self.editions.clear();
+            self.reset_analysis();
             let cfg = AnalyzeConfig {
                 source_iso: PathBuf::from(self.source_iso.trim()),
                 work_dir: PathBuf::from(self.work_dir.trim()),
@@ -161,10 +175,72 @@ impl App {
         }
     }
 
+    fn start_search(&mut self, ctx: &egui::Context) {
+        let Some(image) = self.image_info.clone() else {
+            return;
+        };
+        let (tx, repaint) = self.prepare_job(ctx);
+        self.phase = Phase::Searching;
+        self.offers.clear();
+        self.searched = false;
+        let cfg = SearchConfig {
+            work_dir: PathBuf::from(self.work_dir.trim()),
+            image,
+        };
+        job::spawn_search(cfg, tx, self.cancel.clone(), repaint);
+    }
+
+    fn start_download(&mut self, ctx: &egui::Context) {
+        let offers: Vec<Offer> = self
+            .offers
+            .iter()
+            .filter(|(_, on)| *on)
+            .map(|(o, _)| o.clone())
+            .collect();
+        if offers.is_empty() {
+            return;
+        }
+        let (tx, repaint) = self.prepare_job(ctx);
+        self.phase = Phase::Downloading;
+        let cfg = DownloadConfig {
+            work_dir: PathBuf::from(self.work_dir.trim()),
+            offers,
+        };
+        job::spawn_download(cfg, tx, self.cancel.clone(), repaint);
+    }
+
+    fn prepare_job(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> (std::sync::mpsc::Sender<Event>, Box<dyn Fn() + Send + Sync>) {
+        let (tx, rx) = channel();
+        self.rx = Some(rx);
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.log.clear();
+        self.result = None;
+        self.progress = None;
+        self.step.clear();
+        let c = ctx.clone();
+        let repaint: Box<dyn Fn() + Send + Sync> = Box::new(move || c.request_repaint());
+        (tx, repaint)
+    }
+
     fn poll(&mut self) {
-        let Some(rx) = &self.rx else { return };
+        let Some(rx) = self.rx.take() else { return };
         let mut finished = false;
-        while let Ok(ev) = rx.try_recv() {
+        loop {
+            let ev = match rx.try_recv() {
+                Ok(ev) => ev,
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    // Hintergrund-Thread ist ohne Abschlussmeldung beendet (z. B. Absturz)
+                    self.result = Some(Err(
+                        "Der Vorgang wurde unerwartet beendet (siehe Protokoll)".into(),
+                    ));
+                    finished = true;
+                    break;
+                }
+            };
             match ev {
                 Event::Log(l) => self.log.push(l),
                 Event::Step(s) => {
@@ -176,7 +252,23 @@ impl App {
                     self.label = a.label;
                     self.image_file = a.image_file;
                     self.editions = a.editions.into_iter().map(|e| (e, false)).collect();
+                    self.image_info = a.image;
                     self.analyzed = true;
+                }
+                Event::Searched(offers) => {
+                    // Vorauswahl: alles, was nicht nachweislich schon in der ISO steckt
+                    self.offers = offers
+                        .into_iter()
+                        .map(|o| {
+                            let on = o.newer != Some(false);
+                            (o, on)
+                        })
+                        .collect();
+                    self.searched = true;
+                }
+                Event::Downloaded(files) => {
+                    self.add_updates(files);
+                    self.offers.iter_mut().for_each(|(_, on)| *on = false);
                 }
                 Event::Finished(r) => {
                     self.result = Some(r);
@@ -186,21 +278,57 @@ impl App {
         }
         if finished {
             self.phase = Phase::Idle;
-            self.rx = None;
             self.progress = None;
+        } else {
+            self.rx = Some(rx);
         }
     }
 
-    fn can_build(&self) -> Option<&'static str> {
-        if !self.analyzed {
-            Some("Zuerst die ISO einlesen")
-        } else if !self.editions.iter().any(|(_, on)| *on) {
-            Some("Mindestens eine Edition auswählen")
-        } else if self.output_iso.trim().is_empty() {
-            Some("Ziel-ISO angeben")
-        } else {
-            None
+    /// Alles, was vor „ISO einlesen“ noch fehlt (leer = bereit).
+    fn analyze_blockers(&self) -> Vec<String> {
+        let mut b = Vec::new();
+        if self.source_iso.trim().is_empty() {
+            b.push("Quell-ISO wählen".to_string());
+        } else if !Path::new(self.source_iso.trim()).is_file() {
+            b.push("Quell-ISO nicht gefunden".to_string());
         }
+        if self.work_dir.trim().is_empty() {
+            b.push("Arbeitsordner angeben".to_string());
+        }
+        b
+    }
+
+    /// Alles, was vor „ISO aktualisieren“ noch fehlt (leer = bereit).
+    fn build_blockers(&self) -> Vec<String> {
+        let mut b = Vec::new();
+        if !self.analyzed {
+            b.push("ISO noch nicht eingelesen (Abschnitt 1: „ISO einlesen“)".to_string());
+        } else if !self.editions.iter().any(|(_, on)| *on) {
+            b.push("keine Edition ausgewählt (Abschnitt 2)".to_string());
+        }
+        let out = self.output_iso.trim();
+        if out.is_empty() {
+            b.push("keine Ziel-ISO angegeben (Abschnitt 1)".to_string());
+        } else if Path::new(out).exists() {
+            b.push(
+                "Ziel-ISO existiert bereits – anderen Namen wählen oder Datei löschen".to_string(),
+            );
+        } else if Path::new(out)
+            .parent()
+            .is_some_and(|p| !p.as_os_str().is_empty() && !p.is_dir())
+        {
+            b.push("Ordner der Ziel-ISO existiert nicht".to_string());
+        }
+        for u in &self.updates {
+            if !u.is_file() {
+                let name = u
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                b.push(format!("Update-Datei fehlt: {name}"));
+            }
+        }
+        b
     }
 }
 
@@ -249,7 +377,7 @@ impl eframe::App for App {
                     ui.add_space(8.0);
                     self.section_editions(ui);
                     ui.add_space(8.0);
-                    self.section_updates(ui);
+                    self.section_updates(ui, ctx);
                     ui.add_space(8.0);
                     self.section_options(ui);
                 });
@@ -272,8 +400,7 @@ impl App {
                     let before = self.source_iso.clone();
                     ui.add(egui::TextEdit::singleline(&mut self.source_iso).desired_width(560.0));
                     if self.source_iso != before {
-                        self.analyzed = false;
-                        self.editions.clear();
+                        self.reset_analysis();
                     }
                     if ui.button("Durchsuchen …").clicked()
                         && let Some(p) = rfd::FileDialog::new()
@@ -285,12 +412,16 @@ impl App {
                     ui.end_row();
 
                     ui.label("Arbeitsordner:");
+                    let before = self.work_dir.clone();
                     ui.add(egui::TextEdit::singleline(&mut self.work_dir).desired_width(560.0));
+                    if self.work_dir != before {
+                        self.reset_analysis();
+                    }
                     if ui.button("Wählen …").clicked()
                         && let Some(p) = rfd::FileDialog::new().pick_folder()
                     {
                         self.work_dir = p.display().to_string();
-                        self.analyzed = false;
+                        self.reset_analysis();
                     }
                     ui.end_row();
 
@@ -314,12 +445,16 @@ impl App {
                 .weak(),
             );
             ui.horizontal(|ui| {
-                let ready = !self.source_iso.trim().is_empty() && !self.work_dir.trim().is_empty();
-                if ui
-                    .add_enabled(ready, egui::Button::new("ISO einlesen"))
-                    .clicked()
-                {
-                    self.start(ctx, true);
+                let blockers = self.analyze_blockers();
+                let resp = ui.add_enabled(blockers.is_empty(), egui::Button::new("ISO einlesen"));
+                if blockers.is_empty() {
+                    if resp.clicked() {
+                        self.start(ctx, true);
+                    }
+                } else {
+                    let text = format!("Noch nicht möglich:\n• {}", blockers.join("\n• "));
+                    resp.on_disabled_hover_text(&text);
+                    ui.label(egui::RichText::new(format!("Fehlt: {}", blockers.join(", "))).weak());
                 }
                 if self.analyzed {
                     ui.label(format!("✔ {} eingelesen", self.image_file));
@@ -366,9 +501,11 @@ impl App {
         });
     }
 
-    fn section_updates(&mut self, ui: &mut egui::Ui) {
+    fn section_updates(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.group(|ui| {
             ui.strong("3. Updates (.msu / .cab)");
+            self.catalog_box(ui, ctx);
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 if ui.button("Updates hinzufügen …").clicked()
                     && let Some(files) = rfd::FileDialog::new().add_filter("Windows-Update", &["msu", "cab"]).pick_files() {
@@ -421,6 +558,92 @@ impl App {
         });
     }
 
+    /// Update-Suche im Microsoft Update Catalog.
+    fn catalog_box(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.horizontal(|ui| {
+            let reason = if !self.analyzed {
+                Some("Zuerst die ISO einlesen – die Suche richtet sich nach deren Windows-Build")
+            } else if self.image_info.is_none() {
+                Some("Windows-Build der ISO unbekannt (siehe Protokoll)")
+            } else {
+                None
+            };
+            let resp = ui.add_enabled(
+                reason.is_none(),
+                egui::Button::new("🔎 Updates im Microsoft Update Catalog suchen"),
+            );
+            match (reason, &self.image_info) {
+                (Some(r), _) => {
+                    resp.on_disabled_hover_text(r);
+                }
+                (None, Some(info)) => {
+                    let info = info.display();
+                    if resp
+                        .on_hover_text(format!(
+                            "Sucht das neueste kumulative Update und .NET-Update für Build {info}"
+                        ))
+                        .clicked()
+                    {
+                        self.start_search(ctx);
+                    }
+                }
+                _ => {}
+            }
+            if let Some(info) = &self.image_info {
+                ui.label(
+                    egui::RichText::new(format!("ISO-Stand: Build {}", info.display())).weak(),
+                );
+            }
+        });
+        if self.searched && self.offers.is_empty() {
+            ui.label("Keine passenden Updates gefunden.");
+        }
+        if self.offers.is_empty() {
+            return;
+        }
+        egui::Grid::new("offers")
+            .num_columns(4)
+            .striped(true)
+            .spacing([8.0, 4.0])
+            .show(ui, |ui| {
+                for (o, on) in &mut self.offers {
+                    let kind = match o.kind {
+                        Kind::Cumulative => "Kumulatives Update",
+                        Kind::DotNet => ".NET-Update",
+                    };
+                    ui.checkbox(on, format!("{kind} {}", o.kb))
+                        .on_hover_text(&o.title);
+                    ui.label(egui::RichText::new(&o.date).weak());
+                    ui.label(egui::RichText::new(human(o.size)).weak());
+                    let (text, color) = match (o.newer, o.build) {
+                        (Some(true), Some((b, r))) => (
+                            format!("neuer als die ISO ({b}.{r})"),
+                            egui::Color32::from_rgb(40, 150, 60),
+                        ),
+                        (Some(false), Some((b, r))) => (
+                            format!("in der ISO schon enthalten ({b}.{r})"),
+                            egui::Color32::GRAY,
+                        ),
+                        _ => ("Stand nicht vergleichbar".to_string(), egui::Color32::GRAY),
+                    };
+                    ui.colored_label(color, text);
+                    ui.end_row();
+                }
+            });
+        ui.horizontal(|ui| {
+            let any = self.offers.iter().any(|(_, on)| *on);
+            let resp = ui.add_enabled(any, egui::Button::new("⬇ Ausgewählte herunterladen und hinzufügen"));
+            if any {
+                if resp.on_hover_text("Lädt die Dateien in <Arbeitsordner>\\downloads (mit aria2, Prüfsumme wird kontrolliert) und setzt sie in der richtigen Reihenfolge in die Liste").clicked() {
+                    self.start_download(ctx);
+                }
+            } else {
+                resp.on_disabled_hover_text("Kein Update ausgewählt");
+            }
+            ui.label(egui::RichText::new("Kumulative Updates bringen nötige Checkpoint-Updates automatisch mit.").small().weak());
+        });
+    }
+
     fn section_options(&mut self, ui: &mut egui::Ui) {
         ui.group(|ui| {
             ui.strong("4. Optionen");
@@ -444,13 +667,23 @@ impl App {
                 }
                 ui.label("Abbruch greift zwischen zwei Schritten; eine laufende DISM-Aktion wird zu Ende geführt.");
             } else {
-                let blocker = self.can_build();
+                let blockers = self.build_blockers();
                 let button = egui::Button::new(egui::RichText::new("▶  ISO aktualisieren").strong()).min_size([200.0, 32.0].into());
-                let resp = ui.add_enabled(blocker.is_none(), button);
-                if let Some(b) = blocker {
-                    resp.on_disabled_hover_text(b);
-                } else if resp.clicked() {
-                    self.start(ctx, false);
+                let resp = ui.add_enabled(blockers.is_empty(), button);
+                if blockers.is_empty() {
+                    if resp.clicked() {
+                        self.start(ctx, false);
+                    }
+                } else {
+                    // Grund sowohl beim Überfahren als auch dauerhaft neben dem Knopf anzeigen
+                    let text = format!("Noch nicht möglich:\n• {}", blockers.join("\n• "));
+                    resp.on_disabled_hover_text(&text);
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new("Noch nicht möglich:").strong());
+                        for b in &blockers {
+                            ui.label(format!("• {b}"));
+                        }
+                    });
                 }
             }
         });

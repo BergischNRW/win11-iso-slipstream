@@ -135,6 +135,59 @@ pub fn parse_wim_info(lines: &[String]) -> Vec<Edition> {
     list
 }
 
+/// Version und Architektur eines Images (aus `/Get-WimInfo /Index:n`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageInfo {
+    /// z. B. `x64` oder `arm64` (klein geschrieben)
+    pub arch: String,
+    /// Build, z. B. 26300
+    pub build: u32,
+    /// Update-Stand (ServicePack Build), z. B. 9457
+    pub revision: u32,
+}
+
+impl ImageInfo {
+    pub fn display(&self) -> String {
+        format!("{}.{} ({})", self.build, self.revision, self.arch)
+    }
+}
+
+pub fn get_image_info(ctx: &JobCtx, image: &Path, index: u32, log_dir: &Path) -> Result<ImageInfo> {
+    let out = dism(
+        ctx,
+        vec![
+            "/Get-WimInfo".into(),
+            arg("WimFile", image),
+            format!("/Index:{index}"),
+        ],
+        log_dir,
+    )?;
+    check(&out, "Image-Version lesen")?;
+    parse_image_info(&out.lines).ok_or_else(|| anyhow::anyhow!("Version/Architektur nicht erkannt"))
+}
+
+pub fn parse_image_info(lines: &[String]) -> Option<ImageInfo> {
+    let (mut arch, mut build, mut revision) = (None, None, None);
+    for line in lines {
+        let Some((key, value)) = line.split_once(" : ") else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "Architecture" => arch = Some(value.to_lowercase()),
+            // "10.0.26300"
+            "Version" => build = value.rsplit('.').next().and_then(|b| b.parse().ok()),
+            "ServicePack Build" => revision = value.parse().ok(),
+            _ => {}
+        }
+    }
+    Some(ImageInfo {
+        arch: arch?,
+        build: build?,
+        revision: revision.unwrap_or(0),
+    })
+}
+
 /// Exportiert einen Index in eine (neue oder bestehende) WIM. Funktioniert auch für ESD → WIM.
 pub fn export(ctx: &JobCtx, src: &Path, index: u32, dst: &Path, log_dir: &Path) -> Result<()> {
     let mut args = vec![
@@ -315,6 +368,24 @@ mod tests {
             "C:/u/windows11.0-kb5043080-x64_953449672073f8fb99badb4cc6d5d7849b9c83e8.msu"
         )));
         assert!(!is_dotnet_update(Path::new("C:/u/ssu-26100.1.cab")));
+    }
+
+    #[test]
+    fn parses_image_info() {
+        let text = "Details for image : D:\\sources\\install.wim\n\nIndex : 5\nName : Windows 11 Pro\n\
+                    Architecture : x64\nHal : <undefined>\nVersion : 10.0.26300\nServicePack Build : 9457\n\
+                    ServicePack Level : 0\nEdition : Professional\n";
+        let lines: Vec<String> = text.lines().map(String::from).collect();
+        let i = parse_image_info(&lines).unwrap();
+        assert_eq!(
+            i,
+            ImageInfo {
+                arch: "x64".into(),
+                build: 26300,
+                revision: 9457
+            }
+        );
+        assert!(parse_image_info(&["Index : 1".to_string()]).is_none());
     }
 
     #[test]

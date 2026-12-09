@@ -85,6 +85,88 @@ pub fn run(ctx: &JobCtx, program: &str, raw: &[String], log_output: bool) -> Res
     })
 }
 
+/// Wie [`run`], aber ohne Protokollierung jeder Zeile und mit Abbruch: Bei „Abbrechen“ wird der
+/// Prozess beendet (nur für Downloads – DISM darf nie hart beendet werden).
+pub fn run_killable(ctx: &JobCtx, program: &str, raw: &[String]) -> Result<Output> {
+    ctx.log(format!("> {} {}", program, raw.join(" ")));
+    let mut cmd = Command::new(program);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        for a in raw {
+            cmd.raw_arg(a);
+        }
+    }
+    #[cfg(not(windows))]
+    cmd.args(raw);
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("{program} konnte nicht gestartet werden"))?;
+    let mut stderr = child.stderr.take().expect("stderr");
+    let err_thread = std::thread::spawn(move || {
+        let mut s = Vec::new();
+        let _ = stderr.read_to_end(&mut s);
+        s
+    });
+    let mut stdout = child.stdout.take().expect("stdout");
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = stdout.read(&mut buf) {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut lines = Vec::new();
+    let mut pending = Vec::new();
+    let mut killed = false;
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(250)) {
+            Ok(chunk) => {
+                for b in chunk {
+                    if b == b'\r' || b == b'\n' {
+                        flush_line(ctx, &mut pending, &mut lines, false);
+                    } else {
+                        pending.push(b);
+                    }
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        if !killed && ctx.is_cancelled() {
+            ctx.log("Abbruch – Download wird beendet");
+            let _ = child.kill();
+            killed = true;
+        }
+    }
+    flush_line(ctx, &mut pending, &mut lines, false);
+    let status = child.wait()?;
+    let err = err_thread.join().unwrap_or_default();
+    for l in String::from_utf8_lossy(&err)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+    {
+        ctx.log(format!("  ! {l}"));
+    }
+    ctx.progress(None);
+    if killed {
+        bail!("Vom Benutzer abgebrochen");
+    }
+    Ok(Output {
+        code: status.code().unwrap_or(-1),
+        lines,
+    })
+}
+
 fn flush_line(ctx: &JobCtx, pending: &mut Vec<u8>, lines: &mut Vec<String>, log: bool) {
     if pending.is_empty() {
         return;
@@ -138,8 +220,22 @@ pub fn powershell(ctx: &JobCtx, script: &str) -> Result<Output> {
     run(ctx, "powershell.exe", &args, true)
 }
 
-fn ps_quote(p: &Path) -> String {
-    format!("'{}'", p.display().to_string().replace('\'', "''"))
+pub fn ps_quote(p: &Path) -> String {
+    ps_literal(&p.display().to_string())
+}
+
+/// Text als PowerShell-String in einfachen Anführungszeichen. PowerShell wertet auch die
+/// typografischen Apostrophe (U+2018–U+201B) als Begrenzer, daher werden alle verdoppelt.
+pub fn ps_literal(s: &str) -> String {
+    let mut out = String::from("'");
+    for c in s.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
 }
 
 /// Bindet eine ISO ein und liefert das Wurzelverzeichnis (z. B. `E:\`).
