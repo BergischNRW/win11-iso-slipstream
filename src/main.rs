@@ -242,12 +242,12 @@ fn run_job(
                 }
                 found = offers;
             }
-            job::Event::Downloaded(files) => {
+            job::Event::Downloaded { files, .. } => {
                 for f in &files {
                     println!("DATEI {}", f.display());
                 }
             }
-            job::Event::Step(_) | job::Event::Progress(_) => {}
+            job::Event::Step(_) | job::Event::Progress(_) | job::Event::WorkDirChanged => {}
         }
     }
     anyhow::bail!("Job endete ohne Ergebnis")

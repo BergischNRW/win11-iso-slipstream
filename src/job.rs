@@ -24,8 +24,13 @@ pub enum Event {
     Analyzed(Analysis),
     /// Ergebnis der Update-Suche
     Searched(Vec<Offer>),
-    /// Heruntergeladene Dateien in Installationsreihenfolge
-    Downloaded(Vec<PathBuf>),
+    /// Alle Dateien eines Angebots sind geladen (in Installationsreihenfolge)
+    Downloaded {
+        offer_id: String,
+        files: Vec<PathBuf>,
+    },
+    /// „ISO aktualisieren“ beginnt, den Arbeitsordner zu verändern (danach neu einlesen)
+    WorkDirChanged,
     Finished(Result<String, String>),
 }
 
@@ -203,6 +208,7 @@ fn analyze(ctx: &JobCtx, cfg: &AnalyzeConfig) -> Result<String> {
         ctx.log(format!("Warnung: {e:#}"));
     }
     copied?;
+    ctx.check_cancel()?;
 
     let (image, _) = find_install_image(&work.iso)?;
     let image_file = image.file_name().unwrap().to_string_lossy().to_string();
@@ -224,6 +230,7 @@ fn analyze(ctx: &JobCtx, cfg: &AnalyzeConfig) -> Result<String> {
         }
     };
     let n = editions.len();
+    ctx.check_cancel()?;
     ctx.send(Event::Analyzed(Analysis {
         label,
         image_file: image_file.clone(),
@@ -320,6 +327,7 @@ fn search(ctx: &JobCtx, cfg: &SearchConfig) -> Result<String> {
         cfg.image.display()
     ));
     let offers = catalog::search(ctx, &cfg.image, &work.downloads.join(".katalog"))?;
+    ctx.check_cancel()?;
     for o in &offers {
         let state = match o.newer {
             Some(true) => "neuer als die ISO",
@@ -370,26 +378,33 @@ fn download_offers(ctx: &JobCtx, cfg: &DownloadConfig) -> Result<String> {
         for f in &files {
             ctx.log(format!("  {} → {}", o.kb, f.file_name));
         }
-        plan.extend(files);
+        plan.push((o, files));
     }
     let aria2 = download::ensure_aria2(ctx);
-    let mut done = Vec::new();
-    for (n, f) in plan.iter().enumerate() {
-        ctx.check_cancel()?;
-        ctx.step(format!(
-            "Herunterladen {}/{} – {}",
-            n + 1,
-            plan.len(),
-            f.file_name
-        ));
-        let path = download::fetch_file(ctx, f, &work.downloads, aria2.as_deref())?;
-        // Sofort melden, damit bei einem späteren Fehler die fertigen Dateien schon in der Liste stehen
-        ctx.send(Event::Downloaded(vec![path.clone()]));
-        done.push(path);
+    let total: usize = plan.iter().map(|(_, f)| f.len()).sum();
+    let mut n = 0;
+    for (o, files) in &plan {
+        let mut paths = Vec::new();
+        for f in files {
+            ctx.check_cancel()?;
+            n += 1;
+            ctx.step(format!("Herunterladen {n}/{total} – {}", f.file_name));
+            paths.push(download::fetch_file(
+                ctx,
+                f,
+                &work.downloads,
+                aria2.as_deref(),
+            )?);
+        }
+        // Je fertigem Angebot melden: Bei einem späteren Fehler stehen die fertigen schon in
+        // der Liste, und nur dieses Angebot wird in der Oberfläche abgehakt.
+        ctx.send(Event::Downloaded {
+            offer_id: o.id.clone(),
+            files: paths,
+        });
     }
-    let n = done.len();
     Ok(format!(
-        "{n} Datei(en) in {} bereit und zur Update-Liste hinzugefügt",
+        "{total} Datei(en) in {} bereit und zur Update-Liste hinzugefügt",
         work.downloads.display()
     ))
 }
@@ -422,6 +437,8 @@ fn build(ctx: &JobCtx, cfg: &BuildConfig) -> Result<String> {
 
     // 1. Editionen übernehmen (ESD → WIM, nicht benötigte Indexe entfallen)
     let (src_image, is_esd) = find_install_image(&work.iso)?;
+    ctx.check_cancel()?;
+    ctx.send(Event::WorkDirChanged);
     let wim = sources.join("install.wim");
     let tmp = sources.join("install_neu.wim");
     let _ = fs::remove_file(&tmp);

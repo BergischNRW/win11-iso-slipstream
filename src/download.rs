@@ -97,7 +97,7 @@ fn install_aria2(ctx: &JobCtx, dir: &Path) -> Result<()> {
         staging = ps_quote(&staging),
         dir = ps_quote(dir),
     );
-    let out = system::powershell(ctx, &script)?;
+    let out = system::powershell_killable(ctx, &script)?;
     if out.code != 0 {
         bail!("PowerShell-Code {}", out.code);
     }
@@ -110,7 +110,7 @@ fn install_aria2(ctx: &JobCtx, dir: &Path) -> Result<()> {
 
 /// Hash einer Datei (klein geschrieben, hex) über Get-FileHash.
 fn hash_of(ctx: &JobCtx, file: &Path, algo: &str, hex_len: usize) -> Result<String> {
-    let out = system::powershell(
+    let out = system::powershell_killable(
         ctx,
         &format!(
             "$ErrorActionPreference = 'Stop'\n(Get-FileHash -Algorithm {algo} -LiteralPath {}).Hash.ToLower()\n",

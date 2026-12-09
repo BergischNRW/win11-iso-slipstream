@@ -84,7 +84,7 @@ fn fetch(ctx: &JobCtx, tmp: &Path, url: &str, form: Option<&[(&str, String)]>) -
         ps_str(url),
         ps_str(&file.display().to_string()),
     );
-    let out = system::powershell(ctx, &script)?;
+    let out = system::powershell_killable(ctx, &script)?;
     if out.code != 0 || !file.is_file() {
         bail!("Abruf von {url} fehlgeschlagen (Code {})", out.code);
     }

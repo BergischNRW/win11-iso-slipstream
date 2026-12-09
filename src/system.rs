@@ -94,6 +94,10 @@ fn exec(ctx: &JobCtx, program: &str, raw: &[String], log_output: bool) -> Result
 /// Prozess beendet (nur für Downloads – DISM darf nie hart beendet werden).
 pub fn run_killable(ctx: &JobCtx, program: &str, raw: &[String]) -> Result<Output> {
     ctx.log(format!("> {} {}", program, raw.join(" ")));
+    exec_killable(ctx, program, raw)
+}
+
+fn exec_killable(ctx: &JobCtx, program: &str, raw: &[String]) -> Result<Output> {
     let mut cmd = Command::new(program);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -148,7 +152,7 @@ pub fn run_killable(ctx: &JobCtx, program: &str, raw: &[String]) -> Result<Outpu
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
         if !killed && ctx.is_cancelled() {
-            ctx.log("Abbruch – Download wird beendet");
+            ctx.log(format!("Abbruch – {program} wird beendet"));
             let _ = child.kill();
             killed = true;
         }
@@ -208,6 +212,18 @@ fn parse_percent(line: &str) -> Option<f32> {
 /// Führt ein PowerShell-Skript aus. Das Skript geht im Klartext als `-Command` an PowerShell
 /// (nach den Windows-Regeln gequotet) und steht Zeile für Zeile lesbar im Protokoll.
 pub fn powershell(ctx: &JobCtx, script: &str) -> Result<Output> {
+    let args = powershell_args(ctx, script);
+    exec(ctx, "powershell.exe", &args, true)
+}
+
+/// Wie [`powershell`], aber bei „Abbrechen“ wird PowerShell beendet und die Ausgabe nicht
+/// zeilenweise protokolliert. Nur für Abrufe und Prüfsummen – nie für ISO-Einbinden oder DISM.
+pub fn powershell_killable(ctx: &JobCtx, script: &str) -> Result<Output> {
+    let args = powershell_args(ctx, script);
+    exec_killable(ctx, "powershell.exe", &args)
+}
+
+fn powershell_args(ctx: &JobCtx, script: &str) -> [String; 6] {
     // Ohne die erste Zeile schreibt PowerShell Fortschrittsmeldungen als CLIXML nach stderr;
     // die zweite sorgt dafür, dass Umlaute in Meldungen als UTF-8 ankommen (sonst OEM-Codepage).
     let script = format!(
@@ -221,15 +237,14 @@ pub fn powershell(ctx: &JobCtx, script: &str) -> Result<Output> {
     for l in script.lines().filter(|l| !l.trim().is_empty()) {
         ctx.log(format!("    | {l}"));
     }
-    let args = [
+    [
         "-NoProfile".to_string(),
         "-NonInteractive".to_string(),
         "-ExecutionPolicy".to_string(),
         "Bypass".to_string(),
         "-Command".to_string(),
         win_quote(&script),
-    ];
-    exec(ctx, "powershell.exe", &args, true)
+    ]
 }
 
 /// Quotet ein Argument für die Windows-Befehlszeile (Regeln von CommandLineToArgvW / MSVC-CRT):
@@ -353,6 +368,9 @@ pub fn copy_tree(ctx: &JobCtx, src: &Path, dst: &Path) -> Result<()> {
                 break;
             }
             w.write_all(&buf[..n])?;
+            // Auch mitten in großen Dateien (install.wim) abbrechbar; der halbe Arbeitsordner
+            // wird beim nächsten Einlesen ohnehin neu angelegt.
+            ctx.check_cancel()?;
             done += n as u64;
             if total > 0 {
                 ctx.progress(Some(done as f32 / total as f32));

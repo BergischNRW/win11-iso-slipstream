@@ -60,6 +60,11 @@ struct App {
     cleanup: bool,
     efi_noprompt: bool,
 
+    /// Zuletzt automatisch vorgeschlagene Ziel-ISO (wird beim Quellwechsel mitgeführt)
+    auto_output: String,
+    /// Fenster soll nach dem Ende des laufenden Vorgangs schließen
+    close_after_job: bool,
+
     phase: Phase,
     rx: Option<Receiver<Event>>,
     cancel: Arc<AtomicBool>,
@@ -86,6 +91,8 @@ impl Default for App {
             netfx3: true,
             cleanup: true,
             efi_noprompt: false,
+            auto_output: String::new(),
+            close_after_job: false,
             phase: Phase::Idle,
             rx: None,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -108,6 +115,8 @@ impl App {
         self.image_info = None;
         self.offers.clear();
         self.searched = false;
+        // Eine alte Erfolgsmeldung passt nicht mehr zu geänderter Quelle/Arbeitsordner
+        self.result = None;
     }
 
     fn set_source(&mut self, path: PathBuf) {
@@ -121,11 +130,13 @@ impl App {
         if self.work_dir.is_empty() {
             self.work_dir = dir.join("ISO-Arbeitsordner").display().to_string();
         }
-        if self.output_iso.is_empty() {
+        // Ziel-ISO nur neu vorschlagen, wenn sie leer ist oder noch der alte Vorschlag drinsteht
+        if self.output_iso.trim().is_empty() || self.output_iso == self.auto_output {
             self.output_iso = dir
                 .join(format!("{stem}_aktualisiert.iso"))
                 .display()
                 .to_string();
+            self.auto_output = self.output_iso.clone();
         }
     }
 
@@ -169,8 +180,8 @@ impl App {
                 cleanup: self.cleanup,
                 efi_noprompt: self.efi_noprompt,
             };
-            // Der Arbeitsordner wird verändert – danach muss neu eingelesen werden.
-            self.analyzed = false;
+            // analyzed wird erst bei Event::WorkDirChanged zurückgesetzt – scheitert die
+            // Vorprüfung, bleibt der Arbeitsordner unverändert und muss nicht neu eingelesen werden.
             job::spawn_build(cfg, tx, self.cancel.clone(), repaint);
         }
     }
@@ -233,7 +244,7 @@ impl App {
                 Ok(ev) => ev,
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    // Hintergrund-Thread ist ohne Abschlussmeldung beendet (z. B. Absturz)
+                    // Kanal zu, ohne dass „Finished“ kam: Hintergrund-Thread abgestürzt
                     self.result = Some(Err(
                         "Der Vorgang wurde unerwartet beendet (siehe Protokoll)".into(),
                     ));
@@ -266,13 +277,20 @@ impl App {
                         .collect();
                     self.searched = true;
                 }
-                Event::Downloaded(files) => {
+                Event::Downloaded { offer_id, files } => {
                     self.add_updates(files);
-                    self.offers.iter_mut().for_each(|(_, on)| *on = false);
+                    for (o, on) in &mut self.offers {
+                        if o.id == offer_id {
+                            *on = false;
+                        }
+                    }
                 }
+                Event::WorkDirChanged => self.analyzed = false,
                 Event::Finished(r) => {
                     self.result = Some(r);
                     finished = true;
+                    // Danach schließt der Thread den Kanal – das ist das normale Ende, kein Absturz
+                    break;
                 }
             }
         }
@@ -328,14 +346,59 @@ impl App {
                 b.push(format!("Update-Datei fehlt: {name}"));
             }
         }
+        // Gleicher Dateiname aus zwei Ordnern (z. B. von Hand und aus dem Katalog-Download)
+        let mut names: Vec<String> = self
+            .updates
+            .iter()
+            .filter_map(|u| u.file_name())
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .collect();
+        let total = names.len();
+        names.sort();
+        names.dedup();
+        if names.len() < total {
+            b.push(
+                "eine Update-Datei steht doppelt in der Liste (gleicher Name) – eine entfernen"
+                    .to_string(),
+            );
+        }
+        if self.analyzed
+            && self.netfx3
+            && !Path::new(self.work_dir.trim())
+                .join("iso")
+                .join("sources")
+                .join("sxs")
+                .is_dir()
+        {
+            b.push("sources\\sxs fehlt in der ISO – „.NET 3.5 aktivieren“ abwählen".to_string());
+        }
         b
     }
 }
 
 impl eframe::App for App {
+    /// Läuft vor jedem `ui()` und auch bei minimiertem Fenster (dann ohne `ui()`).
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll();
+
+        // Fenster schließen während eines Vorgangs: beim ersten Mal sauber abbrechen (aria2
+        // beenden, DISM-Schritt zu Ende führen, Image freigeben) und danach schließen.
+        // Ein zweiter Schließwunsch schließt sofort (Notausstieg, falls ein Schritt hängt).
+        if ctx.input(|i| i.viewport().close_requested()) && self.busy() {
+            if self.close_after_job {
+                return;
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.cancel.store(true, Ordering::Relaxed);
+            self.close_after_job = true;
+        }
+        if self.close_after_job && !self.busy() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
-        self.poll();
 
         // Drag & Drop: .iso als Quelle, .msu/.cab als Updates
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -665,7 +728,16 @@ impl App {
                 if ui.add_enabled(!cancelling, egui::Button::new(text)).clicked() {
                     self.cancel.store(true, Ordering::Relaxed);
                 }
-                ui.label("Abbruch greift zwischen zwei Schritten; eine laufende DISM-Aktion wird zu Ende geführt.");
+                if self.close_after_job {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(200, 120, 0),
+                        "Das Fenster schließt sich, sobald der laufende Schritt sauber beendet ist. \
+                         Erneutes Schließen beendet sofort – ein eingebundenes Image muss dann mit \
+                         „dism /Cleanup-Mountpoints“ bereinigt werden.",
+                    );
+                } else {
+                    ui.label("Abbruch greift zwischen zwei Schritten; eine laufende DISM-Aktion wird zu Ende geführt.");
+                }
             } else {
                 let blockers = self.build_blockers();
                 let button = egui::Button::new(egui::RichText::new("▶  ISO aktualisieren").strong()).min_size([200.0, 32.0].into());
@@ -730,5 +802,149 @@ impl App {
                     ui.label(egui::RichText::new(l).monospace().size(12.0));
                 }
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app_with(events: Vec<Event>) -> App {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for e in events {
+            tx.send(e).unwrap();
+        }
+        drop(tx); // Thread beendet
+        App {
+            rx: Some(rx),
+            phase: Phase::Analyzing,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn normal_end_keeps_success() {
+        let mut app = app_with(vec![
+            Event::Log("x".into()),
+            Event::Finished(Ok("fertig".into())),
+        ]);
+        app.poll();
+        assert_eq!(app.result, Some(Ok("fertig".into())));
+        assert!(app.rx.is_none());
+        assert!(matches!(app.phase, Phase::Idle));
+    }
+
+    #[test]
+    fn crash_without_finished_is_reported() {
+        let mut app = app_with(vec![Event::Log("x".into())]);
+        app.poll();
+        assert!(matches!(app.result, Some(Err(_))));
+        assert!(matches!(app.phase, Phase::Idle));
+    }
+
+    fn offer(id: &str, kind: Kind) -> Offer {
+        Offer {
+            kind,
+            id: id.into(),
+            title: format!("Update {id}"),
+            kb: format!("KB{id}"),
+            date: "2026-12-08".into(),
+            size: 1,
+            build: None,
+            newer: Some(true),
+        }
+    }
+
+    #[test]
+    fn download_unticks_only_finished_offer() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Event::Downloaded {
+            offer_id: "lcu".into(),
+            files: vec![PathBuf::from("a.msu"), PathBuf::from("b.msu")],
+        })
+        .unwrap();
+        tx.send(Event::Finished(Err("Abbruch".into()))).unwrap();
+        let mut app = App {
+            rx: Some(rx),
+            phase: Phase::Downloading,
+            offers: vec![
+                (offer("lcu", Kind::Cumulative), true),
+                (offer("net", Kind::DotNet), true),
+            ],
+            ..Default::default()
+        };
+        app.poll();
+        assert_eq!(
+            app.updates,
+            vec![PathBuf::from("a.msu"), PathBuf::from("b.msu")]
+        );
+        assert!(!app.offers[0].1, "fertiges Angebot abgehakt");
+        assert!(app.offers[1].1, "nicht geladenes Angebot bleibt ausgewählt");
+    }
+
+    #[test]
+    fn build_keeps_analysis_until_work_dir_changes() {
+        // Vorprüfung scheitert: kein WorkDirChanged → eingelesen bleibt gültig
+        let mut app = app_with(vec![Event::Finished(
+            Err("Update-Dateiname doppelt".into()),
+        )]);
+        app.analyzed = true;
+        app.poll();
+        assert!(app.analyzed);
+        // Lauf hat begonnen: danach muss neu eingelesen werden
+        let mut app = app_with(vec![
+            Event::WorkDirChanged,
+            Event::Finished(Err("DISM-Fehler".into())),
+        ]);
+        app.analyzed = true;
+        app.poll();
+        assert!(!app.analyzed);
+    }
+
+    #[test]
+    fn source_change_updates_suggested_output_and_clears_result() {
+        let mut app = App {
+            result: Some(Ok("eingelesen".into())),
+            ..Default::default()
+        };
+        app.set_source(PathBuf::from("/isos/A.iso"));
+        assert!(app.output_iso.ends_with("A_aktualisiert.iso"));
+        assert!(app.result.is_none());
+        app.set_source(PathBuf::from("/isos/B.iso"));
+        assert!(
+            app.output_iso.ends_with("B_aktualisiert.iso"),
+            "Vorschlag folgt der Quelle"
+        );
+        // Von Hand eingetragenes Ziel bleibt stehen
+        app.output_iso = "/ziel/eigen.iso".into();
+        app.set_source(PathBuf::from("/isos/C.iso"));
+        assert_eq!(app.output_iso, "/ziel/eigen.iso");
+    }
+
+    #[test]
+    fn duplicate_update_names_block_build() {
+        let app = App {
+            updates: vec![
+                PathBuf::from("/a/windows11.0-kb1-x64.msu"),
+                PathBuf::from("/b/Windows11.0-KB1-x64.msu"),
+            ],
+            ..Default::default()
+        };
+        assert!(app.build_blockers().iter().any(|b| b.contains("doppelt")));
+    }
+
+    #[test]
+    fn running_job_keeps_receiver() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Event::Log("läuft".into())).unwrap();
+        let mut app = App {
+            rx: Some(rx),
+            phase: Phase::Analyzing,
+            ..Default::default()
+        };
+        app.poll();
+        assert!(app.rx.is_some());
+        assert!(app.result.is_none());
+        drop(tx);
     }
 }
