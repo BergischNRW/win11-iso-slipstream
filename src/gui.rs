@@ -4,7 +4,9 @@ use crate::catalog::{Kind, Offer};
 use crate::dism::{Edition, ImageInfo};
 use crate::job::{self, AnalyzeConfig, BuildConfig, DownloadConfig, Event, SearchConfig};
 use crate::system::human;
-use eframe::egui;
+use eframe::egui::{
+    self, Color32, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle, Theme,
+};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,8 +27,297 @@ pub fn run() -> anyhow::Result<()> {
             .with_drag_and_drop(true),
         ..Default::default()
     };
-    eframe::run_native(TITLE, options, Box::new(|_cc| Ok(Box::new(App::default()))))
-        .map_err(|e| anyhow::anyhow!("Oberfläche konnte nicht gestartet werden: {e}"))
+    eframe::run_native(
+        TITLE,
+        options,
+        Box::new(|cc| {
+            let semibold = install_fonts(&cc.egui_ctx);
+            apply_style(&cc.egui_ctx);
+            Ok(Box::new(App {
+                semibold,
+                ..Default::default()
+            }))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("Oberfläche konnte nicht gestartet werden: {e}"))
+}
+
+const SEMIBOLD: &str = "Semibold";
+const SECTION_GAP: f32 = 18.0;
+const CARD_MARGIN: i8 = 14;
+const PAGE_MARGIN: i8 = 16;
+
+/// Themenabhängige Farben (Kontraste >= 5,5:1 auf den jeweiligen Flächen).
+struct Palette {
+    weak: Color32,
+    ok: Color32,
+    warn: Color32,
+    err: Color32,
+    accent: Color32,
+    panel: Color32,
+    card: Color32,
+    stripe: Color32,
+    field: Color32,
+    text: Color32,
+    card_stroke: Color32,
+    ctrl_stroke: Color32,
+}
+
+impl Palette {
+    fn of(dark: bool) -> Self {
+        let g = Color32::from_gray;
+        let c = Color32::from_rgb;
+        if dark {
+            Palette {
+                text: c(230, 230, 230),
+                weak: c(170, 170, 170),
+                ok: c(100, 214, 130),
+                warn: c(255, 180, 70),
+                err: c(255, 120, 120),
+                accent: c(140, 196, 255),
+                panel: g(24),
+                card: g(33),
+                stripe: g(42),
+                field: g(17),
+                card_stroke: g(64),
+                ctrl_stroke: g(120),
+            }
+        } else {
+            Palette {
+                text: c(28, 28, 28),
+                weak: c(92, 92, 92),
+                ok: c(0, 110, 45),
+                warn: c(148, 76, 0),
+                err: c(176, 28, 28),
+                accent: c(0, 74, 140),
+                panel: g(244),
+                card: g(255),
+                stripe: g(244),
+                field: g(255),
+                card_stroke: g(205),
+                ctrl_stroke: g(140),
+            }
+        }
+    }
+}
+
+fn pal(ui: &egui::Ui) -> Palette {
+    Palette::of(ui.visuals().dark_mode)
+}
+
+fn win_font(names: &[&str]) -> Option<Vec<u8>> {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let dir = root.join("Fonts");
+    names.iter().find_map(|n| std::fs::read(dir.join(n)).ok())
+}
+
+/// Lädt Windows-Systemschriften zur Laufzeit (nichts eingebettet). Liefert, ob Semibold vorhanden ist.
+fn install_fonts(ctx: &egui::Context) -> bool {
+    let mut fonts = FontDefinitions::default();
+    let mut semibold = false;
+    if let Some(bytes) = win_font(&["segoeui.ttf"]) {
+        fonts
+            .font_data
+            .insert("win-ui".into(), Arc::new(FontData::from_owned(bytes)));
+        if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
+            list.insert(0, "win-ui".into());
+        }
+        if let Some(bytes) = win_font(&["seguisb.ttf", "segoeuib.ttf"]) {
+            fonts.font_data.insert(
+                "win-ui-semibold".into(),
+                Arc::new(FontData::from_owned(bytes)),
+            );
+            let mut chain = vec!["win-ui-semibold".to_string()];
+            chain.extend(
+                fonts
+                    .families
+                    .get(&FontFamily::Proportional)
+                    .cloned()
+                    .unwrap_or_default(),
+            );
+            fonts
+                .families
+                .insert(FontFamily::Name(SEMIBOLD.into()), chain);
+            semibold = true;
+        }
+    }
+    if let Some(bytes) = win_font(&["CascadiaMono.ttf", "consola.ttf"]) {
+        fonts
+            .font_data
+            .insert("win-mono".into(), Arc::new(FontData::from_owned(bytes)));
+        if let Some(list) = fonts.families.get_mut(&FontFamily::Monospace) {
+            list.insert(0, "win-mono".into());
+        }
+    }
+    ctx.set_fonts(fonts);
+    semibold
+}
+
+fn apply_style(ctx: &egui::Context) {
+    ctx.set_theme(egui::ThemePreference::System);
+    for theme in [Theme::Light, Theme::Dark] {
+        ctx.style_mut_of(theme, |s| {
+            let dark = theme == Theme::Dark;
+            let p = Palette::of(dark);
+            s.text_styles.insert(
+                TextStyle::Small,
+                FontId::new(12.5, FontFamily::Proportional),
+            );
+            s.text_styles
+                .insert(TextStyle::Body, FontId::new(14.5, FontFamily::Proportional));
+            s.text_styles.insert(
+                TextStyle::Button,
+                FontId::new(14.5, FontFamily::Proportional),
+            );
+            s.text_styles.insert(
+                TextStyle::Heading,
+                FontId::new(22.0, FontFamily::Proportional),
+            );
+            s.text_styles.insert(
+                TextStyle::Monospace,
+                FontId::new(14.0, FontFamily::Monospace),
+            );
+            s.spacing.item_spacing = egui::vec2(10.0, 8.0);
+            s.spacing.button_padding = egui::vec2(14.0, 6.0);
+            s.spacing.interact_size = egui::vec2(44.0, 30.0);
+            s.spacing.icon_width = 17.0;
+            s.spacing.icon_width_inner = 9.0;
+            s.spacing.icon_spacing = 7.0;
+            s.spacing.indent = 22.0;
+            let v = &mut s.visuals;
+            v.panel_fill = p.panel;
+            v.window_fill = p.panel;
+            v.faint_bg_color = p.stripe;
+            v.extreme_bg_color = p.field;
+            v.weak_text_color = Some(p.weak);
+            v.warn_fg_color = p.warn;
+            v.error_fg_color = p.err;
+            v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
+            v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.card_stroke);
+            v.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text);
+            v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.ctrl_stroke);
+            let (idle, hover) = if dark { (52, 66) } else { (232, 220) };
+            v.widgets.inactive.weak_bg_fill = Color32::from_gray(idle);
+            v.widgets.hovered.weak_bg_fill = Color32::from_gray(hover);
+            let r = egui::CornerRadius::same(6);
+            v.widgets.noninteractive.corner_radius = r;
+            v.widgets.inactive.corner_radius = r;
+            v.widgets.hovered.corner_radius = r;
+            v.widgets.active.corner_radius = r;
+        });
+    }
+}
+
+fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let p = pal(ui);
+    egui::Frame::new()
+        .fill(p.card)
+        .stroke(Stroke::new(1.0, p.card_stroke))
+        .corner_radius(8.0)
+        .inner_margin(CARD_MARGIN)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+        .inner
+}
+
+fn section_title(ui: &mut egui::Ui, semibold: bool, text: &str) {
+    let mut t = egui::RichText::new(text).size(17.0).color(pal(ui).accent);
+    t = if semibold {
+        t.family(FontFamily::Name(SEMIBOLD.into()))
+    } else {
+        t.strong()
+    };
+    ui.label(t);
+    ui.add_space(4.0);
+}
+
+/// Eine Zeile „Beschriftung – Eingabefeld – Knopf“. Das Feld füllt den Rest der Breite, ohne dass
+/// Knopf- oder Beschriftungsbreiten geschätzt werden müssen (Knopf wird zuerst rechts platziert).
+/// Rückgabe: (Text geändert, Knopf geklickt).
+fn path_row(ui: &mut egui::Ui, label: &str, text: &mut String, button: &str) -> (bool, bool) {
+    let mut changed = false;
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        // Feste Breite für die Beschriftung und gleich breite Knöpfe: Alle Felder beginnen und
+        // enden bündig untereinander.
+        let h = ui.spacing().interact_size.y;
+        ui.allocate_ui_with_layout(
+            egui::vec2(120.0, h),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_size(egui::vec2(120.0, h));
+                ui.label(label);
+            },
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            clicked = ui
+                .add(egui::Button::new(button).min_size(egui::vec2(160.0, 0.0)))
+                .clicked();
+            changed = ui
+                .add(egui::TextEdit::singleline(text).desired_width(f32::INFINITY))
+                .changed();
+        });
+    });
+    (changed, clicked)
+}
+
+/// Blendet die Ränder eines Scrollbereichs weich in den Hintergrund aus, solange dort noch
+/// Inhalt verborgen ist: oben, sobald gescrollt wurde, unten, solange noch etwas folgt.
+/// Die Stärke wächst mit dem verbleibenden Weg, damit der Verlauf am Ende sanft verschwindet.
+fn scroll_fade<R>(
+    ui: &egui::Ui,
+    out: &egui::scroll_area::ScrollAreaOutput<R>,
+    bg: Color32,
+    height: f32,
+) {
+    let mut r = out.inner_rect;
+    let scroll = &ui.spacing().scroll;
+    if scroll.floating {
+        // Den schwebenden Scrollbalken nicht überdecken.
+        r.max.x -= scroll.bar_width + scroll.bar_outer_margin;
+    }
+    let max = (out.content_size.y - r.height()).max(0.0);
+    let offset = out.state.clamped_offset().y;
+    let height = height.min(r.height() / 3.0);
+    let top = (offset / height).clamp(0.0, 1.0);
+    let bottom = ((max - offset) / height).clamp(0.0, 1.0);
+    let painter = ui.painter().with_clip_rect(r);
+    let band = |y0: f32, y1: f32, c0: Color32, c1: Color32| {
+        let mut m = egui::Mesh::default();
+        m.colored_vertex(egui::pos2(r.left(), y0), c0);
+        m.colored_vertex(egui::pos2(r.right(), y0), c0);
+        m.colored_vertex(egui::pos2(r.left(), y1), c1);
+        m.colored_vertex(egui::pos2(r.right(), y1), c1);
+        m.add_triangle(0, 1, 2);
+        m.add_triangle(1, 2, 3);
+        painter.add(m);
+    };
+    if top > 0.0 {
+        band(
+            r.top(),
+            r.top() + height,
+            bg.gamma_multiply(top),
+            Color32::TRANSPARENT,
+        );
+    }
+    if bottom > 0.0 {
+        band(
+            r.bottom() - height,
+            r.bottom(),
+            Color32::TRANSPARENT,
+            bg.gamma_multiply(bottom),
+        );
+    }
+}
+
+fn hint(ui: &mut egui::Ui, text: impl Into<String>) {
+    let c = pal(ui).weak;
+    ui.label(egui::RichText::new(text.into()).small().color(c));
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -72,6 +363,8 @@ struct App {
     step: String,
     progress: Option<f32>,
     result: Option<Result<String, String>>,
+    /// Windows-Schrift Segoe UI Semibold wurde geladen
+    semibold: bool,
 }
 
 impl Default for App {
@@ -100,6 +393,7 @@ impl Default for App {
             step: String::new(),
             progress: None,
             result: None,
+            semibold: false,
         }
     }
 }
@@ -420,94 +714,84 @@ impl eframe::App for App {
 
         egui::Panel::bottom("log")
             .resizable(true)
-            .default_size(240.0)
-            .min_size(120.0)
+            .default_size(220.0)
+            .min_size(140.0)
+            .frame(
+                egui::Frame::side_top_panel(ui.style())
+                    .inner_margin(egui::Margin::symmetric(PAGE_MARGIN, 10)),
+            )
             .show(ui, |ui| self.log_panel(ui));
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::central_panel(ui.style()).inner_margin(PAGE_MARGIN))
+            .show(ui, |ui| {
+            let out = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.heading(TITLE);
                 if !cfg!(windows) {
                     ui.colored_label(
-                        egui::Color32::from_rgb(200, 120, 0),
+                        pal(ui).warn,
                         "Hinweis: DISM gibt es nur unter Windows – Einlesen und Aktualisieren funktionieren nur dort.",
                     );
                 }
-                ui.add_space(6.0);
+                ui.add_space(10.0);
                 let busy = self.busy();
                 ui.add_enabled_ui(!busy, |ui| {
                     self.section_source(ui, ctx);
-                    ui.add_space(8.0);
+                    ui.add_space(SECTION_GAP);
                     self.section_editions(ui);
-                    ui.add_space(8.0);
+                    ui.add_space(SECTION_GAP);
                     self.section_updates(ui, ctx);
-                    ui.add_space(8.0);
+                    ui.add_space(SECTION_GAP);
                     self.section_options(ui);
                 });
-                ui.add_space(10.0);
+                ui.add_space(20.0);
                 self.section_actions(ui, ctx);
             });
+            scroll_fade(ui, &out, ui.visuals().panel_fill, 48.0);
         });
     }
 }
 
 impl App {
     fn section_source(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.group(|ui| {
-            ui.strong("1. Quelle und Ziel");
-            egui::Grid::new("paths")
-                .num_columns(3)
-                .spacing([8.0, 6.0])
-                .show(ui, |ui| {
-                    ui.label("Quell-ISO:");
-                    let before = self.source_iso.clone();
-                    ui.add(egui::TextEdit::singleline(&mut self.source_iso).desired_width(560.0));
-                    if self.source_iso != before {
-                        self.reset_analysis();
-                    }
-                    if ui.button("Durchsuchen …").clicked()
-                        && let Some(p) = rfd::FileDialog::new()
-                            .add_filter("ISO-Abbild", &["iso"])
-                            .pick_file()
-                    {
-                        self.set_source(p);
-                    }
-                    ui.end_row();
-
-                    ui.label("Arbeitsordner:");
-                    let before = self.work_dir.clone();
-                    ui.add(egui::TextEdit::singleline(&mut self.work_dir).desired_width(560.0));
-                    if self.work_dir != before {
-                        self.reset_analysis();
-                    }
-                    if ui.button("Wählen …").clicked()
-                        && let Some(p) = rfd::FileDialog::new().pick_folder()
-                    {
-                        self.work_dir = p.display().to_string();
-                        self.reset_analysis();
-                    }
-                    ui.end_row();
-
-                    ui.label("Ziel-ISO:");
-                    ui.add(egui::TextEdit::singleline(&mut self.output_iso).desired_width(560.0));
-                    if ui.button("Speichern unter …").clicked()
-                        && let Some(p) = rfd::FileDialog::new()
-                            .add_filter("ISO-Abbild", &["iso"])
-                            .save_file()
-                    {
-                        self.output_iso = p.display().to_string();
-                    }
-                    ui.end_row();
-                });
-            ui.label(
-                egui::RichText::new(
-                    "Der Arbeitsordner braucht etwa das Dreifache der ISO-Größe an freiem Platz \
-                     (ISO-Inhalt, eingebundenes Image, Exporte).",
-                )
-                .small()
-                .weak(),
+        card(ui, |ui| {
+            section_title(ui, self.semibold, "1. Quelle und Ziel");
+            let (changed, browse) =
+                path_row(ui, "Quell-ISO:", &mut self.source_iso, "Durchsuchen …");
+            if changed {
+                self.reset_analysis();
+            }
+            if browse
+                && let Some(p) = rfd::FileDialog::new()
+                    .add_filter("ISO-Abbild", &["iso"])
+                    .pick_file()
+            {
+                self.set_source(p);
+            }
+            ui.add_space(6.0);
+            let (changed, browse) = path_row(ui, "Arbeitsordner:", &mut self.work_dir, "Wählen …");
+            if changed {
+                self.reset_analysis();
+            }
+            if browse && let Some(p) = rfd::FileDialog::new().pick_folder() {
+                self.work_dir = p.display().to_string();
+                self.reset_analysis();
+            }
+            ui.add_space(6.0);
+            let (_, browse) = path_row(ui, "Ziel-ISO:", &mut self.output_iso, "Speichern unter …");
+            if browse
+                && let Some(p) = rfd::FileDialog::new()
+                    .add_filter("ISO-Abbild", &["iso"])
+                    .save_file()
+            {
+                self.output_iso = p.display().to_string();
+            }
+            hint(
+                ui,
+                "Der Arbeitsordner braucht etwa das Dreifache der ISO-Größe an freiem Platz \
+                 (ISO-Inhalt, eingebundenes Image, Exporte).",
             );
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let blockers = self.analyze_blockers();
                 let resp = ui.add_enabled(blockers.is_empty(), egui::Button::new("ISO einlesen"));
                 if blockers.is_empty() {
@@ -527,17 +811,17 @@ impl App {
     }
 
     fn section_editions(&mut self, ui: &mut egui::Ui) {
-        ui.group(|ui| {
-            ui.strong("2. Editionen behalten");
+        card(ui, |ui| {
+            section_title(ui, self.semibold, "2. Editionen behalten");
             if self.editions.is_empty() {
                 ui.label(egui::RichText::new("Erscheint nach dem Einlesen der ISO.").weak());
                 return;
             }
-            ui.horizontal(|ui| {
-                if ui.small_button("Alle").clicked() {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Alle").clicked() {
                     self.editions.iter_mut().for_each(|(_, on)| *on = true);
                 }
-                if ui.small_button("Keine").clicked() {
+                if ui.button("Keine").clicked() {
                     self.editions.iter_mut().for_each(|(_, on)| *on = false);
                 }
                 let n = self.editions.iter().filter(|(_, on)| *on).count();
@@ -549,7 +833,7 @@ impl App {
             egui::Grid::new("editions")
                 .num_columns(3)
                 .striped(true)
-                .spacing([12.0, 4.0])
+                .spacing([16.0, 8.0])
                 .show(ui, |ui| {
                     for (e, on) in &mut self.editions {
                         ui.checkbox(on, format!("Index {}", e.index));
@@ -565,43 +849,77 @@ impl App {
     }
 
     fn section_updates(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.group(|ui| {
-            ui.strong("3. Updates (.msu / .cab)");
+        card(ui, |ui| {
+            section_title(ui, self.semibold, "3. Updates (.msu / .cab)");
             self.catalog_box(ui, ctx);
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Updates hinzufügen …").clicked()
-                    && let Some(files) = rfd::FileDialog::new().add_filter("Windows-Update", &["msu", "cab"]).pick_files() {
-                        self.add_updates(files);
-                    }
-                if ui.add_enabled(!self.updates.is_empty(), egui::Button::new("Alle entfernen")).clicked() {
+                    && let Some(files) = rfd::FileDialog::new()
+                        .add_filter("Windows-Update", &["msu", "cab"])
+                        .pick_files()
+                {
+                    self.add_updates(files);
+                }
+                if ui
+                    .add_enabled(
+                        !self.updates.is_empty(),
+                        egui::Button::new("Alle entfernen"),
+                    )
+                    .clicked()
+                {
                     self.updates.clear();
                 }
                 ui.label(egui::RichText::new("oder Dateien ins Fenster ziehen").weak());
             });
             let mut action: Option<(usize, i32)> = None;
-            egui::Grid::new("updates").num_columns(4).striped(true).spacing([8.0, 4.0]).show(ui, |ui| {
-                let n = self.updates.len();
-                for (i, p) in self.updates.iter().enumerate() {
-                    ui.label(format!("{}.", i + 1));
-                    let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                    ui.label(name).on_hover_text(p.display().to_string());
-                    let size = std::fs::metadata(p).map(|m| human(m.len())).unwrap_or_else(|_| "fehlt".into());
-                    ui.label(egui::RichText::new(size).weak());
-                    ui.horizontal(|ui| {
-                        if ui.add_enabled(i > 0, egui::Button::new("▲").small()).clicked() {
-                            action = Some((i, -1));
-                        }
-                        if ui.add_enabled(i + 1 < n, egui::Button::new("▼").small()).clicked() {
-                            action = Some((i, 1));
-                        }
-                        if ui.add(egui::Button::new("✖").small()).on_hover_text("Entfernen").clicked() {
-                            action = Some((i, 0));
-                        }
-                    });
-                    ui.end_row();
-                }
-            });
+            egui::Grid::new("updates")
+                .num_columns(4)
+                .striped(true)
+                .spacing([14.0, 8.0])
+                .show(ui, |ui| {
+                    let n = self.updates.len();
+                    for (i, p) in self.updates.iter().enumerate() {
+                        ui.label(format!("{}.", i + 1));
+                        let name = p
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        ui.label(name).on_hover_text(p.display().to_string());
+                        let size = std::fs::metadata(p)
+                            .map(|m| human(m.len()))
+                            .unwrap_or_else(|_| "fehlt".into());
+                        ui.label(egui::RichText::new(size).weak());
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    i > 0,
+                                    egui::Button::new("▲").min_size(egui::vec2(30.0, 26.0)),
+                                )
+                                .clicked()
+                            {
+                                action = Some((i, -1));
+                            }
+                            if ui
+                                .add_enabled(
+                                    i + 1 < n,
+                                    egui::Button::new("▼").min_size(egui::vec2(30.0, 26.0)),
+                                )
+                                .clicked()
+                            {
+                                action = Some((i, 1));
+                            }
+                            if ui
+                                .add(egui::Button::new("✖").min_size(egui::vec2(30.0, 26.0)))
+                                .on_hover_text("Entfernen")
+                                .clicked()
+                            {
+                                action = Some((i, 0));
+                            }
+                        });
+                        ui.end_row();
+                    }
+                });
             match action {
                 Some((i, 0)) => {
                     self.updates.remove(i);
@@ -609,21 +927,18 @@ impl App {
                 Some((i, d)) => self.updates.swap(i, (i as i32 + d) as usize),
                 None => {}
             }
-            ui.label(
-                egui::RichText::new(
-                    "Reihenfolge = Installationsreihenfolge: Servicing Stack (SSU) vor dem kumulativen Update; \
-                     bei Checkpoint-Updates zuerst das Checkpoint-Update. .NET-Updates (Dateiname mit „-ndp“) \
-                     werden automatisch erst nach Bereinigung und .NET-3.5-Aktivierung eingespielt.",
-                )
-                .small()
-                .weak(),
+            hint(
+                ui,
+                "Reihenfolge = Installationsreihenfolge: Servicing Stack (SSU) vor dem kumulativen Update; \
+                 bei Checkpoint-Updates zuerst das Checkpoint-Update. .NET-Updates (Dateiname mit „-ndp“) \
+                 werden automatisch erst nach Bereinigung und .NET-3.5-Aktivierung eingespielt.",
             );
         });
     }
 
     /// Update-Suche im Microsoft Update Catalog.
     fn catalog_box(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let reason = if !self.analyzed {
                 Some("Zuerst die ISO einlesen – die Suche richtet sich nach deren Windows-Build")
             } else if self.image_info.is_none() {
@@ -664,10 +979,11 @@ impl App {
         if self.offers.is_empty() {
             return;
         }
+        let p = pal(ui);
         egui::Grid::new("offers")
             .num_columns(4)
             .striped(true)
-            .spacing([8.0, 4.0])
+            .spacing([14.0, 8.0])
             .show(ui, |ui| {
                 for (o, on) in &mut self.offers {
                     let kind = match o.kind {
@@ -679,21 +995,19 @@ impl App {
                     ui.label(egui::RichText::new(&o.date).weak());
                     ui.label(egui::RichText::new(human(o.size)).weak());
                     let (text, color) = match (o.newer, o.build) {
-                        (Some(true), Some((b, r))) => (
-                            format!("neuer als die ISO ({b}.{r})"),
-                            egui::Color32::from_rgb(40, 150, 60),
-                        ),
-                        (Some(false), Some((b, r))) => (
-                            format!("in der ISO schon enthalten ({b}.{r})"),
-                            egui::Color32::GRAY,
-                        ),
-                        _ => ("Stand nicht vergleichbar".to_string(), egui::Color32::GRAY),
+                        (Some(true), Some((b, r))) => {
+                            (format!("neuer als die ISO ({b}.{r})"), p.ok)
+                        }
+                        (Some(false), Some((b, r))) => {
+                            (format!("in der ISO schon enthalten ({b}.{r})"), p.weak)
+                        }
+                        _ => ("Stand nicht vergleichbar".to_string(), p.weak),
                     };
                     ui.colored_label(color, text);
                     ui.end_row();
                 }
             });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let any = self.offers.iter().any(|(_, on)| *on);
             let resp = ui.add_enabled(any, egui::Button::new("⬇ Ausgewählte herunterladen und hinzufügen"));
             if any {
@@ -703,25 +1017,35 @@ impl App {
             } else {
                 resp.on_disabled_hover_text("Kein Update ausgewählt");
             }
-            ui.label(egui::RichText::new("Kumulative Updates bringen nötige Checkpoint-Updates automatisch mit.").small().weak());
+            hint(ui, "Kumulative Updates bringen nötige Checkpoint-Updates automatisch mit.");
         });
     }
 
     fn section_options(&mut self, ui: &mut egui::Ui) {
-        ui.group(|ui| {
-            ui.strong("4. Optionen");
-            ui.checkbox(&mut self.netfx3, ".NET Framework 3.5 aktivieren (Quelle: sources\\sxs der ISO)");
+        card(ui, |ui| {
+            section_title(ui, self.semibold, "4. Optionen");
+            ui.checkbox(
+                &mut self.netfx3,
+                ".NET Framework 3.5 aktivieren (Quelle: sources\\sxs der ISO)",
+            );
             ui.checkbox(&mut self.cleanup, "Komponentenbereinigung mit /ResetBase (kleiner, Updates danach nicht deinstallierbar)");
-            ui.checkbox(&mut self.efi_noprompt, "UEFI-Start ohne „Press any key to boot from CD or DVD“ (efisys_noprompt.bin)");
+            ui.checkbox(
+                &mut self.efi_noprompt,
+                "UEFI-Start ohne „Press any key to boot from CD or DVD“ (efisys_noprompt.bin)",
+            );
             ui.horizontal(|ui| {
                 ui.label("Datenträgerbezeichnung:");
-                ui.add(egui::TextEdit::singleline(&mut self.label).desired_width(260.0).char_limit(32));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.label)
+                        .desired_width(320.0)
+                        .char_limit(32),
+                );
             });
         });
     }
 
     fn section_actions(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if self.busy() {
                 let cancelling = self.cancel.load(Ordering::Relaxed);
                 let text = if cancelling { "Wird abgebrochen …" } else { "Abbrechen" };
@@ -730,7 +1054,7 @@ impl App {
                 }
                 if self.close_after_job {
                     ui.colored_label(
-                        egui::Color32::from_rgb(200, 120, 0),
+                        pal(ui).warn,
                         "Das Fenster schließt sich, sobald der laufende Schritt sauber beendet ist. \
                          Erneutes Schließen beendet sofort – ein eingebundenes Image muss dann mit \
                          „dism /Cleanup-Mountpoints“ bereinigt werden.",
@@ -740,7 +1064,7 @@ impl App {
                 }
             } else {
                 let blockers = self.build_blockers();
-                let button = egui::Button::new(egui::RichText::new("▶  ISO aktualisieren").strong()).min_size([200.0, 32.0].into());
+                let button = egui::Button::new(egui::RichText::new("▶  ISO aktualisieren").strong().size(16.0)).min_size([240.0, 38.0].into());
                 let resp = ui.add_enabled(blockers.is_empty(), button);
                 if blockers.is_empty() {
                     if resp.clicked() {
@@ -762,7 +1086,8 @@ impl App {
     }
 
     fn log_panel(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(4.0);
+        let p = pal(ui);
+        ui.add_space(6.0);
         if self.busy() {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -773,34 +1098,38 @@ impl App {
                 None => egui::ProgressBar::new(0.0).animate(true),
             };
             ui.add(bar);
+            ui.add_space(6.0);
         } else if let Some(r) = &self.result {
             match r {
-                Ok(msg) => {
-                    ui.colored_label(egui::Color32::from_rgb(40, 150, 60), format!("✔ {msg}"))
-                }
-                Err(e) => ui.colored_label(egui::Color32::from_rgb(200, 50, 50), format!("✖ {e}")),
+                Ok(msg) => ui.colored_label(p.ok, format!("✔ {msg}")),
+                Err(e) => ui.colored_label(p.err, format!("✖ {e}")),
             };
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("Protokoll").strong());
-            if ui.small_button("Kopieren").clicked() {
+            if ui.button("Kopieren").clicked() {
                 ui.ctx().copy_text(self.log.join("\n"));
             }
             if !self.work_dir.trim().is_empty() {
-                ui.label(
-                    egui::RichText::new("(auch in protokoll.log und dism.log im Arbeitsordner)")
-                        .small()
-                        .weak(),
-                );
+                hint(ui, "(auch in protokoll.log und dism.log im Arbeitsordner)");
             }
         });
-        egui::ScrollArea::vertical()
-            .stick_to_bottom(true)
-            .auto_shrink([false, false])
+        egui::Frame::new()
+            .fill(ui.visuals().extreme_bg_color)
+            .stroke(Stroke::new(1.0, p.card_stroke))
+            .corner_radius(6.0)
+            .inner_margin(8.0)
             .show(ui, |ui| {
-                for l in &self.log {
-                    ui.label(egui::RichText::new(l).monospace().size(12.0));
-                }
+                ui.set_width(ui.available_width());
+                let out = egui::ScrollArea::vertical()
+                    .stick_to_bottom(true)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for l in &self.log {
+                            ui.label(egui::RichText::new(l).monospace());
+                        }
+                    });
+                scroll_fade(ui, &out, ui.visuals().extreme_bg_color, 24.0);
             });
     }
 }

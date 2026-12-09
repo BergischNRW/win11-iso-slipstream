@@ -52,6 +52,9 @@ Protokolle: `protokoll.log` (Programm) und `dism.log` (DISM) im Arbeitsordner.
 
 Ist ein Knopf ausgegraut, steht beim Überfahren und daneben, was noch fehlt.
 
+Die Oberfläche folgt automatisch der Windows-Einstellung für helle bzw. dunkle Apps. Als Schrift dient Segoe UI
+(Protokoll: Cascadia Mono bzw. Consolas) aus dem Windows-Schriftordner; sie ist nicht im Programm enthalten.
+
 **Update-Suche**
 - Quelle ist der [Microsoft Update Catalog](https://www.catalog.update.microsoft.com). Er hat keine offizielle
   Schnittstelle; das Tool wertet die Suchseite aus. Ändert Microsoft den Seitenaufbau, kann die Suche ausfallen –
@@ -160,7 +163,8 @@ Neue Version veröffentlichen:
 |---|---|
 | ISO-Writer | Win11-26H2-ISO (DE) neu gebaut: unter macOS und Windows als UDF eingebunden, alle 1067 Dateien bitgleich; Boot in QEMU (BIOS, UEFI, UEFI ohne Tastendruck) bis zum Windows-Setup |
 | DISM-Ablauf | Windows 11 (ARM64) mit x64-Image, Edition Pro: kumulatives Update 26300.9457 → 26300.9974, .NET 3.5, .NET 4.8.1-Rollup, Bereinigung und neue ISO fehlerfrei; Ergebnis per Paketliste gegengeprüft |
-| Noch offen | Windows-Installation von einer erzeugten ISO bis zum Desktop; Oberfläche (GUI) unter Windows; Lauf auf x64-Hardware |
+| Oberfläche | Windows 11 (ARM64-VM): Einlesen, Update-Suche und Download, Abbruch und Schließen; helle und dunkle Darstellung |
+| Noch offen | Windows-Installation von einer erzeugten ISO bis zum Desktop; Lauf auf x64-Hardware; Darstellung bei Skalierung über 100 % |
 
 ## Quellen
 
