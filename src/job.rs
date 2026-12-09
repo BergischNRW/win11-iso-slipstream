@@ -88,7 +88,12 @@ impl JobCtx {
             secs / 60 % 60,
             secs % 60
         );
-        if let Some(f) = self.log_file.lock().unwrap().as_mut() {
+        if let Some(f) = self
+            .log_file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
             let _ = writeln!(f, "{line}");
         }
         let _ = self.tx.send(Event::Log(line));
@@ -120,7 +125,10 @@ impl JobCtx {
 
     fn open_log(&self, path: &Path) {
         let f = OpenOptions::new().create(true).append(true).open(path).ok();
-        *self.log_file.lock().unwrap() = f;
+        *self
+            .log_file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = f;
     }
 
     fn send(&self, e: Event) {

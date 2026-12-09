@@ -5,7 +5,8 @@ use anyhow::{Context, Result, bail};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::thread::JoinHandle;
 
 pub struct Output {
     pub code: i32,
@@ -30,33 +31,9 @@ pub fn run(ctx: &JobCtx, program: &str, raw: &[String], log_output: bool) -> Res
 }
 
 /// Wie [`run`], aber ohne die Befehlszeile zu protokollieren (der Aufrufer protokolliert selbst).
+/// Liest blockierend bis zum Ende – der Prozess wird nie beendet (DISM!).
 fn exec(ctx: &JobCtx, program: &str, raw: &[String], log_output: bool) -> Result<Output> {
-    let mut cmd = Command::new(program);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        for a in raw {
-            cmd.raw_arg(a);
-        }
-    }
-    #[cfg(not(windows))]
-    cmd.args(raw);
-
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("{program} konnte nicht gestartet werden"))?;
-    let mut stderr = child.stderr.take().expect("stderr");
-    let err_thread = std::thread::spawn(move || {
-        let mut s = Vec::new();
-        let _ = stderr.read_to_end(&mut s);
-        s
-    });
-
+    let (mut child, err_thread) = spawn_piped(program, raw)?;
     let mut stdout = child.stdout.take().expect("stdout");
     let mut lines = Vec::new();
     let mut pending = Vec::new();
@@ -66,28 +43,11 @@ fn exec(ctx: &JobCtx, program: &str, raw: &[String], log_output: bool) -> Result
         if n == 0 {
             break;
         }
-        for &b in &buf[..n] {
-            if b == b'\r' || b == b'\n' {
-                flush_line(ctx, &mut pending, &mut lines, log_output);
-            } else {
-                pending.push(b);
-            }
-        }
+        split_lines(ctx, &buf[..n], &mut pending, &mut lines, log_output);
     }
     flush_line(ctx, &mut pending, &mut lines, log_output);
-    let status = child.wait()?;
-    let err = err_thread.join().unwrap_or_default();
-    for l in String::from_utf8_lossy(&err)
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-    {
-        ctx.log(format!("  ! {l}"));
-    }
-    ctx.progress(None);
-    Ok(Output {
-        code: status.code().unwrap_or(-1),
-        lines,
-    })
+    let code = finish(ctx, &mut child, err_thread)?;
+    Ok(Output { code, lines })
 }
 
 /// Wie [`run`], aber ohne Protokollierung jeder Zeile und mit Abbruch: Bei „Abbrechen“ wird der
@@ -98,31 +58,7 @@ pub fn run_killable(ctx: &JobCtx, program: &str, raw: &[String]) -> Result<Outpu
 }
 
 fn exec_killable(ctx: &JobCtx, program: &str, raw: &[String]) -> Result<Output> {
-    let mut cmd = Command::new(program);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        for a in raw {
-            cmd.raw_arg(a);
-        }
-    }
-    #[cfg(not(windows))]
-    cmd.args(raw);
-
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("{program} konnte nicht gestartet werden"))?;
-    let mut stderr = child.stderr.take().expect("stderr");
-    let err_thread = std::thread::spawn(move || {
-        let mut s = Vec::new();
-        let _ = stderr.read_to_end(&mut s);
-        s
-    });
+    let (mut child, err_thread) = spawn_piped(program, raw)?;
     let mut stdout = child.stdout.take().expect("stdout");
     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
     std::thread::spawn(move || {
@@ -139,15 +75,7 @@ fn exec_killable(ctx: &JobCtx, program: &str, raw: &[String]) -> Result<Output> 
     let mut killed = false;
     loop {
         match rx.recv_timeout(std::time::Duration::from_millis(250)) {
-            Ok(chunk) => {
-                for b in chunk {
-                    if b == b'\r' || b == b'\n' {
-                        flush_line(ctx, &mut pending, &mut lines, false);
-                    } else {
-                        pending.push(b);
-                    }
-                }
-            }
+            Ok(chunk) => split_lines(ctx, &chunk, &mut pending, &mut lines, false),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
@@ -158,6 +86,46 @@ fn exec_killable(ctx: &JobCtx, program: &str, raw: &[String]) -> Result<Output> 
         }
     }
     flush_line(ctx, &mut pending, &mut lines, false);
+    let code = finish(ctx, &mut child, err_thread)?;
+    if killed {
+        bail!("Vom Benutzer abgebrochen");
+    }
+    Ok(Output { code, lines })
+}
+
+/// Startet ein Programm ohne Konsolenfenster mit umgeleiteter Ausgabe; stderr wird in einem
+/// eigenen Thread gesammelt (sonst kann ein volles stderr-Rohr den Prozess blockieren).
+fn spawn_piped(program: &str, raw: &[String]) -> Result<(Child, JoinHandle<Vec<u8>>)> {
+    let mut cmd = Command::new(program);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        for a in raw {
+            cmd.raw_arg(a);
+        }
+    }
+    #[cfg(not(windows))]
+    cmd.args(raw);
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("{program} konnte nicht gestartet werden"))?;
+    let mut stderr = child.stderr.take().expect("stderr");
+    let err_thread = std::thread::spawn(move || {
+        let mut s = Vec::new();
+        let _ = stderr.read_to_end(&mut s);
+        s
+    });
+    Ok((child, err_thread))
+}
+
+/// Wartet auf das Prozessende, protokolliert stderr und liefert den Exit-Code.
+fn finish(ctx: &JobCtx, child: &mut Child, err_thread: JoinHandle<Vec<u8>>) -> Result<i32> {
     let status = child.wait()?;
     let err = err_thread.join().unwrap_or_default();
     for l in String::from_utf8_lossy(&err)
@@ -167,13 +135,24 @@ fn exec_killable(ctx: &JobCtx, program: &str, raw: &[String]) -> Result<Output> 
         ctx.log(format!("  ! {l}"));
     }
     ctx.progress(None);
-    if killed {
-        bail!("Vom Benutzer abgebrochen");
+    Ok(status.code().unwrap_or(-1))
+}
+
+/// Zerlegt einen Ausgabeblock an CR/LF in Zeilen (angefangene Zeilen bleiben in `pending`).
+fn split_lines(
+    ctx: &JobCtx,
+    chunk: &[u8],
+    pending: &mut Vec<u8>,
+    lines: &mut Vec<String>,
+    log: bool,
+) {
+    for &b in chunk {
+        if b == b'\r' || b == b'\n' {
+            flush_line(ctx, pending, lines, log);
+        } else {
+            pending.push(b);
+        }
     }
-    Ok(Output {
-        code: status.code().unwrap_or(-1),
-        lines,
-    })
 }
 
 fn flush_line(ctx: &JobCtx, pending: &mut Vec<u8>, lines: &mut Vec<String>, log: bool) {
@@ -225,10 +204,12 @@ pub fn powershell_killable(ctx: &JobCtx, script: &str) -> Result<Output> {
 
 fn powershell_args(ctx: &JobCtx, script: &str) -> [String; 6] {
     // Ohne die erste Zeile schreibt PowerShell Fortschrittsmeldungen als CLIXML nach stderr;
-    // die zweite sorgt dafür, dass Umlaute in Meldungen als UTF-8 ankommen (sonst OEM-Codepage).
+    // die zweite sorgt dafür, dass Umlaute in Meldungen als UTF-8 ankommen (sonst OEM-Codepage);
+    // die dritte lässt jeden Fehler das Skript mit Exit-Code 1 beenden.
     let script = format!(
         "$ProgressPreference = 'SilentlyContinue'\n\
          [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n\
+         $ErrorActionPreference = 'Stop'\n\
          {script}"
     );
     ctx.log(
@@ -295,8 +276,7 @@ pub fn ps_literal(s: &str) -> String {
 /// Der Rückgabewert `true` heißt: Das Tool hat sie eingebunden und muss sie wieder lösen.
 pub fn mount_iso(ctx: &JobCtx, iso: &Path) -> Result<(PathBuf, bool)> {
     let script = format!(
-        "$ErrorActionPreference = 'Stop'\n\
-         $p = {p}\n\
+        "$p = {p}\n\
          $img = Get-DiskImage -ImagePath $p\n\
          if ($img.Attached) {{ Write-Output 'BEREITS=1' }} else {{ Mount-DiskImage -ImagePath $p | Out-Null }}\n\
          $l = $null\n\
@@ -328,7 +308,7 @@ pub fn mount_iso(ctx: &JobCtx, iso: &Path) -> Result<(PathBuf, bool)> {
 
 pub fn dismount_iso(ctx: &JobCtx, iso: &Path) -> Result<()> {
     let script = format!(
-        "$ErrorActionPreference = 'Stop'\nDismount-DiskImage -ImagePath {} | Out-Null\n",
+        "Dismount-DiskImage -ImagePath {} | Out-Null\n",
         ps_quote(iso)
     );
     let out = powershell(ctx, &script)?;

@@ -78,8 +78,7 @@ fn fetch(ctx: &JobCtx, tmp: &Path, url: &str, form: Option<&[(&str, String)]>) -
         None => String::new(),
     };
     let script = format!(
-        "$ErrorActionPreference = 'Stop'\n\
-         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12\n\
+        "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12\n\
          Invoke-WebRequest -UseBasicParsing -UserAgent 'Mozilla/5.0' -TimeoutSec 120 -Uri {} {body} -OutFile {}\n",
         ps_str(url),
         ps_str(&file.display().to_string()),

@@ -82,8 +82,7 @@ fn install_aria2(ctx: &JobCtx, dir: &Path) -> Result<()> {
     let _ = fs::remove_file(&zip);
     let _ = system::remove_dir_force(&staging);
     let script = format!(
-        "$ErrorActionPreference = 'Stop'\n\
-         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12\n\
+        "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12\n\
          Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 -Uri '{ARIA2_URL}' -OutFile {zip}\n\
          $h = (Get-FileHash -Algorithm SHA256 -LiteralPath {zip}).Hash.ToLower()\n\
          if ($h -ne '{ARIA2_SHA256}') {{ Remove-Item -LiteralPath {zip}; throw \"Prüfsumme falsch: $h\" }}\n\
@@ -113,7 +112,7 @@ fn hash_of(ctx: &JobCtx, file: &Path, algo: &str, hex_len: usize) -> Result<Stri
     let out = system::powershell_killable(
         ctx,
         &format!(
-            "$ErrorActionPreference = 'Stop'\n(Get-FileHash -Algorithm {algo} -LiteralPath {}).Hash.ToLower()\n",
+            "(Get-FileHash -Algorithm {algo} -LiteralPath {}).Hash.ToLower()\n",
             ps_quote(file)
         ),
     )?;
