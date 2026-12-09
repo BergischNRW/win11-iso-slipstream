@@ -1,0 +1,103 @@
+# Baut win11-iso-slipstream bei jedem Push und Pull Request (Formatierung, Tests, Clippy, Windows-.exe).
+# Ein Tag v<Version> (z. B. v0.2.0, muss zur Version in Cargo.toml passen) erzeugt zusätzlich ein GitHub-Release.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Feste Rust-Version für reproduzierbare Builds; beim Aktualisieren hier anpassen.
+  RUST_VERSION: "1.100.1"
+  TARGET: x86_64-pc-windows-gnu
+
+jobs:
+  build:
+    name: Prüfen und bauen
+    runs-on: ubuntu-latest
+    steps:
+      # ab v6.0.3 mit Unterstützung für SHA-256-Repositories
+      - uses: actions/checkout@v7
+
+      - name: Rust und MinGW installieren
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal \
+            --component clippy,rustfmt --target "$TARGET"
+          rustup default "$RUST_VERSION"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mingw-w64
+          rustc --version
+          x86_64-w64-mingw32-gcc --version | head -n 1
+
+      - name: Formatierung
+        run: cargo fmt --check
+
+      - name: Tests
+        run: cargo test --locked
+
+      - name: Clippy (Windows-Ziel)
+        run: cargo clippy --locked --target "$TARGET" -- -D warnings
+
+      - name: Release-Build
+        run: cargo build --locked --release --target "$TARGET"
+
+      - name: Version mit Tag abgleichen
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 \
+            | python3 -c 'import json, sys; print(json.load(sys.stdin)["packages"][0]["version"])')
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME passt nicht zur Version $version in Cargo.toml"
+            exit 1
+          fi
+
+      - name: Dateien bereitstellen
+        id: dist
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            label="$GITHUB_REF_NAME"
+          else
+            label="${GITHUB_SHA:0:12}"
+          fi
+          name="win11-iso-slipstream-$label-x64"
+          mkdir dist
+          cp "target/$TARGET/release/win11-iso-slipstream.exe" "dist/$name.exe"
+          (cd dist && sha256sum "$name.exe" > "$name.exe.sha256")
+          cat "dist/$name.exe.sha256"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.dist.outputs.name }}
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: GitHub-Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Release anlegen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -l dist
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Win11 ISO Slipstream $GITHUB_REF_NAME" \
+            --generate-notes

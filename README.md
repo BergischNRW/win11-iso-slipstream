@@ -1,5 +1,7 @@
 # Win11 ISO Slipstream
 
+[![Build](https://github.com/BergischNRW/win11-iso-slipstream/actions/workflows/build.yml/badge.svg)](https://github.com/BergischNRW/win11-iso-slipstream/actions/workflows/build.yml)
+
 *Windows tool (Rust/egui) that slipstreams updates (.msu/.cab) and .NET 3.5 into Windows 11 ISOs, removes unneeded editions and writes a bootable ISO – no ADK required. Documentation in German.*
 
 Grafisches Werkzeug, das eine Windows-11-ISO auf den aktuellen Stand bringt und verkleinert:
@@ -14,6 +16,13 @@ Grafisches Werkzeug, das eine Windows-11-ISO auf den aktuellen Stand bringt und 
 Die Schritte entsprechen den Befehlen aus
 [woshub.com – Add Updates into Windows Image](https://woshub.com/add-updates-into-windows-image/),
 hier automatisiert und mit grafischer Oberfläche.
+
+## Download
+
+Fertige Programmdatei (`win11-iso-slipstream-vX.Y.Z-x64.exe`, mit SHA-256-Prüfsumme) unter
+[Releases](https://github.com/BergischNRW/win11-iso-slipstream/releases). Die Datei ist nicht signiert, daher kann
+Windows SmartScreen beim ersten Start warnen. Prüfsumme kontrollieren:
+`Get-FileHash .\win11-iso-slipstream-vX.Y.Z-x64.exe -Algorithm SHA256`
 
 ## Voraussetzungen
 
@@ -105,6 +114,18 @@ Ergebnis: `target/x86_64-pc-windows-gnu/release/win11-iso-slipstream.exe`. Die D
 Unter Windows selbst genügt `cargo build --release`.
 
 Tests: `cargo test`. Dazu gehört ein Rundlauf-Test, der eine ISO schreibt und mit einem eigenen UDF-Leser zurückliest.
+
+### Automatischer Build auf GitHub
+
+`.github/workflows/build.yml` läuft bei jedem Push auf `main`, bei Pull Requests und von Hand: Formatierung,
+Tests, Clippy (Windows-Ziel, Warnungen = Fehler) und Release-Build mit Rust 1.100.1 und MinGW unter Ubuntu.
+Die .exe samt Prüfsumme liegt danach als Artefakt am Lauf.
+
+Neue Version veröffentlichen:
+
+1. `version` in `Cargo.toml` erhöhen (z. B. `0.2.0`), `cargo build` ausführen (aktualisiert `Cargo.lock`), committen.
+2. Tag setzen und pushen: `git tag v0.2.0` und `git push origin main v0.2.0`.
+3. Der Workflow prüft, ob Tag und `Cargo.toml` übereinstimmen, baut und legt das Release mit .exe und Prüfsumme an.
 
 ## Teststand
 
