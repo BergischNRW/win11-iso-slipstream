@@ -1,0 +1,136 @@
+# AGENTS.md – Hinweise für KI-Assistenten und Mitwirkende
+
+Diese Datei fasst die wichtigsten Regeln, Entscheidungen und Fallstricke des Projekts zusammen. Sie ist öffentlich;
+die Bedienung für Anwender steht in der [README](README.md).
+
+## Zweck
+
+Win11 ISO Slipstream ist ein Windows-Werkzeug in Rust mit egui/eframe-Oberfläche. Es integriert Updates (.msu/.cab)
+in Windows-11-ISOs und aktiviert .NET 3.5 aus `sources\sxs`. Außerdem entfernt es nicht benötigte Editionen, wandelt
+install.esd in install.wim um und räumt das Image auf. Am Ende schreibt es mit einem eigenen ISO-Writer eine
+bootfähige ISO. Die Befehlsfolge entspricht
+[woshub.com – Add Updates into Windows Image](https://woshub.com/add-updates-into-windows-image/).
+
+## Festgelegte Entscheidungen
+
+Diese Punkte nicht ohne ausdrücklichen Auftrag ändern:
+
+- **Zielplattform nur Windows 10/11**, nur **Windows-11-ISOs**. Entwickelt wird auch auf macOS/Linux per Cross-Compile.
+- **Nur x64-Build** (`x86_64-pc-windows-gnu`). Auf Windows on ARM läuft die exe über die x64-Emulation; einen eigenen
+  ARM64-Build gibt es nicht.
+- Updates werden **nur in install.wim** eingespielt, nicht in boot.wim oder winre.wim.
+- **Eigener ISO-Writer** (`src/iso.rs`) statt oscdimg/Windows ADK.
+- **Renderer wgpu** (DirectX 12), nicht glow/OpenGL. glow wäre rund 5 MB kleiner. Auf Rechnern ohne 3D-Treiber (RDP
+  ohne GPU, VMs ohne 3D-Beschleunigung, Server) gibt es aber oft nur OpenGL 1.1, und das Fenster würde nicht starten.
+- **Minimale Abhängigkeiten**: anyhow, eframe, rfd (Build: embed-manifest, embed-resource). Neue Crates nur mit
+  gutem Grund.
+- Die Oberfläche folgt der **Windows-Einstellung hell/dunkel** (`ThemePreference::System`), ohne eigenen Schalter.
+
+## Aufbau
+
+| Datei | Inhalt |
+|---|---|
+| `src/main.rs` | Start der GUI bzw. CLI (`build-iso`, `run`, `search`; Aufrufe im Kopfkommentar) |
+| `src/gui.rs` | Oberfläche: Schriften, Palette Hell/Dunkel, Abschnitte, Ausblendverlauf beim Scrollen |
+| `src/job.rs` | Abläufe Einlesen/Suchen/Herunterladen/Aktualisieren im Hintergrund-Thread, Events per mpsc |
+| `src/dism.rs` | dism.exe-Aufrufe (`/English`, Argumente als `/Key:"Pfad"`) |
+| `src/system.rs` | Prozess-Runner, PowerShell, Quoting, ISO einbinden, Kopieren |
+| `src/catalog.rs` | Suche im Microsoft Update Catalog (wertet die HTML-Seiten aus, keine offizielle API) |
+| `src/download.rs` | Download per aria2 (Fallback curl), Prüfsummen, erlaubte Hosts |
+| `src/iso.rs` | ISO-Writer: ISO 9660 + UDF 1.02 + El Torito (BIOS und UEFI) |
+| `build.rs` | Admin-Manifest und Programm-Icon (`assets/`) |
+
+## Bauen und prüfen
+
+```
+cargo fmt --check
+cargo test
+cargo clippy --target x86_64-pc-windows-gnu --all-targets -- -D warnings
+cargo build --release --target x86_64-pc-windows-gnu
+```
+
+Für das Windows-Ziel wird MinGW-w64 gebraucht. Die CI (`.github/workflows/build.yml`) führt dieselben Schritte mit
+fester Rust-Version (`RUST_VERSION`) aus. Clippy-Warnungen gelten als Fehler. Die GUI läuft nur unter Windows; auf
+anderen Systemen sind nur Kompilieren, Tests und der CLI-Befehl `build-iso` sinnvoll.
+
+## Konventionen
+
+- **Sprache Deutsch** für Oberfläche, Protokoll, Fehlermeldungen, Kommentare und Commit-Nachrichten.
+- **KI-Mitwirkung** nur im Commit-Trailer (`Co-Authored-By: …`) und in der README kennzeichnen, nicht in der Oberfläche.
+- **Commit, Push, Tag und Release nur auf ausdrückliche Anweisung** des Maintainers.
+- Arbeitsordner werden nur geleert, wenn sie die Markierungsdatei `.win11-iso-slipstream` enthalten. Diesen Schutz
+  nie abschwächen.
+- Nur gemessene oder gemeldete Werte anzeigen bzw. dokumentieren, nichts schätzen. Ungeprüftes als offen kennzeichnen.
+
+## Sicherheitsregeln (nicht aufweichen)
+
+- **Prozessargumente:** Pfade und Werte immer über `system::win_quote` (Regeln von CommandLineToArgvW) und `raw_arg`.
+  Kein String-Zusammenbau mit eigenen Anführungszeichen.
+- **PowerShell:** Skripte im Klartext über `-Command`, damit sie im Protokoll lesbar sind (kein `-EncodedCommand`).
+  Zeichenketten nur über `ps_literal`/`ps_quote`; diese verdoppeln `'` und die typografischen Apostrophe
+  U+2018–U+201B. Den gemeinsamen Vorspann (`$ErrorActionPreference='Stop'`, UTF-8-Ausgabe,
+  `$ProgressPreference`) setzt `system.rs`, nicht jedes Skript selbst.
+- **Downloads:**
+  - nur https;
+  - nur Hosts aus `ALLOWED_HOSTS` (Microsoft/Windows Update);
+  - Dateinamen nur `[A-Za-z0-9._-]` mit .msu/.cab;
+  - SHA-1 aus dem Katalog ist Pflicht;
+  - aria2 wird als ZIP und als aria2c.exe per SHA-256 geprüft, vor jedem Start erneut.
+- **Abbrechen:**
+  - DISM und das Einbinden der ISO laufen mit `run`/`exec` und werden nie hart beendet, weil sonst Mounts hängen bleiben.
+  - Downloads, Katalogabruf und Prüfsummen laufen mit `run_killable`/`powershell_killable` und sind abbrechbar.
+- Prozesse starten mit `CREATE_NO_WINDOW`; die exe fordert per Manifest Administratorrechte an.
+
+## egui/eframe 0.38 – Stolperfallen
+
+- API von 0.38: `eframe::App::ui` zeichnet, `App::logic` läuft auch bei minimiertem Fenster (Events abholen,
+  Schließen behandeln); Panels heißen `egui::Panel::bottom(..)`.
+- Schließen während eines Laufs: erstes Schließen → `ViewportCommand::CancelClose`, Job abbrechen, nach dem Ende
+  schließen. Ein zweites Schließen beendet sofort (Notausstieg).
+- Ein Job endet immer mit `Event::Finished`. Bricht der Kanal ohne `Finished` ab, ist der Thread abgestürzt, und das
+  wird als Fehler gemeldet.
+- `TextEdit::desired_width` wirkt in einer nicht letzten `Grid`-Spalte nicht (Spaltenbreite bleibt klein). Pfadzeilen
+  deshalb mit Right-to-Left-Layout und `desired_width(f32::INFINITY)`.
+- Schriften (Segoe UI, Cascadia Mono/Consolas) werden zur Laufzeit aus `%SystemRoot%\Fonts` geladen und nicht
+  eingebettet (Lizenz). Die egui-Schriften bleiben als Rückfall für Symbole (✔ ✖ ▲ ▼ 🔎 ▶) dahinter.
+- Farben immer aus der Palette in `gui.rs` (Hell/Dunkel), keine festen `Color32`-Werte. Textfarben brauchen mindestens
+  4,5 : 1 Kontrast gegen den jeweiligen Hintergrund.
+- `RichText::strong()` ändert nur die Farbe; echtes Halbfett nur über die eigene Schriftfamilie.
+
+## Windows/DISM – Stolperfallen
+
+- PowerShell 5.1 gibt ohne `[Console]::OutputEncoding = UTF8` die OEM-Codepage aus, dann werden Umlaute zu U+FFFD.
+- Jedes Update in einem eigenen Ordner einspielen. Bei der Checkpoint-Suche im gemeinsamen Ordner scheitert DISM an
+  MSU-Dateien über 4 GiB (0x80070057).
+- DISM meldet „completed successfully“ auch dann, wenn ein Update nicht zutrifft oder schon enthalten ist. Deshalb
+  vergleicht das Tool die Paketliste vor und nach jedem Update.
+- Hängen gebliebene Mounts: `dism /Cleanup-Mountpoints`. Ruhezustand des Rechners während `/Unmount-Image /Commit`
+  kann DISM stundenlang blockieren.
+- .NET 3.5 offline aktiviert steht danach auf „Enable Pending“; abgeschlossen wird es im Setup.
+
+## ISO-Writer testen (ohne Windows)
+
+- `win11-iso-slipstream build-iso <Quellordner> <Ziel.iso> [--label NAME] [--efi-noprompt]`, Ergebnis einbinden und
+  mit dem Original per `diff -r` vergleichen.
+- Boot-Test in QEMU: BIOS mit `-machine pc -cdrom …`, UEFI mit `-machine q35` und OVMF.
+- QEMU-Fallen bei Windows 11 26H2:
+  - Die Standard-CPU `qemu64` führt zur Neustart-Schleife (fehlendes POPCNT/SSE4.2).
+  - Mit `-cpu max` hängt der Start.
+  - Funktioniert: `-cpu Nehalem`, ca. 2,8 GB RAM, `-smp 2`.
+
+## Release
+
+1. `version` in `Cargo.toml` erhöhen, `cargo build` (aktualisiert `Cargo.lock`), committen.
+2. Warten, bis die CI auf `main` grün ist.
+3. Annotiertes Tag `vX.Y.Z` setzen und pushen. Die CI prüft Tag gegen `Cargo.toml`, baut ohne Cache und legt das
+   GitHub-Release mit exe und SHA-256-Datei an.
+
+Das Repository nutzt das SHA-256-Objektformat; `actions/checkout` ab v6.0.3 kommt damit zurecht. Dependabot prüft
+montags Cargo und GitHub Actions; die Rust-Version in `build.yml` wird von Hand angehoben.
+
+## Offene Punkte
+
+- Windows-Installation von einer erzeugten ISO bis zum Desktop
+- Lauf auf x64-Hardware (bisher Windows 11 ARM64 mit x64-Image)
+- Darstellung bei Skalierung über 100 %
+- Wechsel Hell/Dunkel bei laufendem Programm
