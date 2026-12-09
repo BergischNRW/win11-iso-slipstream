@@ -108,6 +108,9 @@ anderen Systemen sind nur Kompilieren, Tests und der CLI-Befehl `build-iso` sinn
 
 ## Windows/DISM – Stolperfallen
 
+- `Mount-DiskImage`/`Get-DiskImage` scheitern mit „Falscher Parameter“ (0x80070057) bei ISOs auf Freigaben, die kein
+  echtes SMB sind (z. B. Ordnerfreigaben von VMs), und bei komprimierten/verschlüsselten Dateien. Dann kopiert
+  `analyze` die ISO als `quelle.iso` in den Arbeitsordner, bindet die Kopie ein und löscht sie danach.
 - PowerShell 5.1 gibt ohne `[Console]::OutputEncoding = UTF8` die OEM-Codepage aus, dann werden Umlaute zu U+FFFD.
 - Jedes Update in einem eigenen Ordner einspielen. Bei der Checkpoint-Suche im gemeinsamen Ordner scheitert DISM an
   MSU-Dateien über 4 GiB (0x80070057).

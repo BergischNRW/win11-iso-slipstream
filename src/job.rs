@@ -16,6 +16,8 @@ use std::time::Instant;
 
 /// Markierungsdatei: Nur Arbeitsordner mit dieser Datei werden vom Tool geleert.
 const MARKER: &str = ".win11-iso-slipstream";
+/// Lokale Kopie der Quell-ISO, falls sie sich am Ursprungsort nicht einbinden lässt.
+const LOCAL_ISO: &str = "quelle.iso";
 
 pub enum Event {
     Log(String),
@@ -198,7 +200,7 @@ fn analyze(ctx: &JobCtx, cfg: &AnalyzeConfig) -> Result<String> {
         bail!("Quell-ISO {} nicht gefunden", cfg.source_iso.display());
     }
     let work = WorkDir::new(&cfg.work_dir);
-    prepare_work_dir(ctx, &work)?;
+    prepare_work_dir(ctx, &work, &cfg.source_iso)?;
     ctx.open_log(&work.root.join("protokoll.log"));
     ctx.log(format!("Quell-ISO: {}", cfg.source_iso.display()));
 
@@ -206,14 +208,52 @@ fn analyze(ctx: &JobCtx, cfg: &AnalyzeConfig) -> Result<String> {
     ctx.log(format!("Datenträgerbezeichnung: {label}"));
 
     ctx.step("ISO einbinden");
-    let (drive, mounted_by_us) = system::mount_iso(ctx, &cfg.source_iso)?;
+    let (mounted_iso, local_copy, (drive, mounted_by_us)) = match system::mount_iso(
+        ctx,
+        &cfg.source_iso,
+    ) {
+        Ok(m) => (cfg.source_iso.clone(), None, m),
+        Err(e) => {
+            // Windows bindet Abbilder auf manchen Freigaben (z. B. Ordnerfreigaben von VMs)
+            // sowie komprimierte oder verschlüsselte Dateien nicht ein – eine lokale Kopie geht.
+            ctx.log(format!(
+                    "Hinweis: {e:#}. Die ISO wird in den Arbeitsordner kopiert und von dort eingebunden."
+                ));
+            let copy = work.root.join(LOCAL_ISO);
+            if same_file(&cfg.source_iso, &copy) {
+                // Die Quelle ist selbst die Kopie – sie darf nicht überschrieben werden.
+                return Err(e);
+            }
+            ctx.step("ISO in den Arbeitsordner kopieren");
+            let mounted = system::copy_file(ctx, &cfg.source_iso, &copy).and_then(|()| {
+                ctx.step("Kopie der ISO einbinden");
+                system::mount_iso(ctx, &copy)
+            });
+            match mounted {
+                Ok(m) => (copy.clone(), Some(copy), m),
+                Err(e) => {
+                    let _ = fs::remove_file(&copy);
+                    return Err(e);
+                }
+            }
+        }
+    };
     ctx.step(format!(
         "ISO-Inhalt von {} in den Arbeitsordner kopieren",
         drive.display()
     ));
     let copied = system::copy_tree(ctx, &drive, &work.iso);
-    if mounted_by_us && let Err(e) = system::dismount_iso(ctx, &cfg.source_iso) {
+    if mounted_by_us && let Err(e) = system::dismount_iso(ctx, &mounted_iso) {
         ctx.log(format!("Warnung: {e:#}"));
+    }
+    if let Some(copy) = local_copy {
+        // Virenscanner prüfen die frisch geschriebene ISO oft minutenlang; so lange blockiert
+        // das Löschen (gemessen: 25 min mit Defender). Daher im Hintergrund löschen. Bleibt die
+        // Datei liegen (z. B. Programmende vorher), räumt das nächste Einlesen sie weg.
+        ctx.log(format!("{} wird im Hintergrund gelöscht", copy.display()));
+        std::thread::spawn(move || {
+            let _ = fs::remove_file(copy);
+        });
     }
     copied?;
     ctx.check_cancel()?;
@@ -248,7 +288,7 @@ fn analyze(ctx: &JobCtx, cfg: &AnalyzeConfig) -> Result<String> {
     Ok(format!("{image_file} mit {n} Edition(en) eingelesen"))
 }
 
-fn prepare_work_dir(ctx: &JobCtx, work: &WorkDir) -> Result<()> {
+fn prepare_work_dir(ctx: &JobCtx, work: &WorkDir, source_iso: &Path) -> Result<()> {
     if work.root.exists() {
         let non_empty = fs::read_dir(&work.root)?.next().is_some();
         if non_empty && !work.root.join(MARKER).exists() {
@@ -278,11 +318,24 @@ fn prepare_work_dir(ctx: &JobCtx, work: &WorkDir) -> Result<()> {
         }
     }
     ctx.step("Arbeitsordner vorbereiten");
+    // Liegengebliebene lokale ISO-Kopie eines früheren Laufs – außer sie ist selbst die Quelle.
+    let stale = work.root.join(LOCAL_ISO);
+    if stale.exists()
+        && !same_file(&stale, source_iso)
+        && let Err(e) = fs::remove_file(&stale)
+    {
+        ctx.log(format!("Warnung: {} nicht gelöscht ({e})", stale.display()));
+    }
     system::remove_dir_force(&work.iso)?;
     system::remove_dir_force(&work.updates)?;
     fs::create_dir_all(&work.iso)?;
     fs::create_dir_all(&work.mount)?;
     Ok(())
+}
+
+/// Beide Pfade zeigen auf dieselbe vorhandene Datei.
+fn same_file(a: &Path, b: &Path) -> bool {
+    matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
 }
 
 fn dir_has_entries(dir: &Path) -> bool {

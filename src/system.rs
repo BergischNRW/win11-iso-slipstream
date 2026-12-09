@@ -354,32 +354,53 @@ pub fn copy_tree(ctx: &JobCtx, src: &Path, dst: &Path) -> Result<()> {
     let mut buf = vec![0u8; 8 << 20];
     for (rel, _) in &files {
         ctx.check_cancel()?;
-        let from = src.join(rel);
         let to = dst.join(rel);
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut r =
-            File::open(&from).with_context(|| format!("Kann {} nicht lesen", from.display()))?;
-        let mut w =
-            File::create(&to).with_context(|| format!("Kann {} nicht anlegen", to.display()))?;
-        loop {
-            let n = r.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            w.write_all(&buf[..n])?;
-            // Auch mitten in großen Dateien (install.wim) abbrechbar; der halbe Arbeitsordner
-            // wird beim nächsten Einlesen ohnehin neu angelegt.
-            ctx.check_cancel()?;
-            done += n as u64;
-            if total > 0 {
-                ctx.progress(Some(done as f32 / total as f32));
-            }
-        }
+        copy_with_progress(ctx, &src.join(rel), &to, &mut buf, &mut done, total)?;
     }
     ctx.progress(None);
     Ok(())
+}
+
+/// Kopiert eine einzelne (große) Datei mit Fortschritt; abbrechbar.
+pub fn copy_file(ctx: &JobCtx, src: &Path, dst: &Path) -> Result<()> {
+    let total = fs::metadata(src)
+        .with_context(|| format!("Kann {} nicht lesen", src.display()))?
+        .len();
+    ctx.log(format!("Kopiere {} ({})", src.display(), human(total)));
+    let mut buf = vec![0u8; 8 << 20];
+    let mut done = 0u64;
+    let r = copy_with_progress(ctx, src, dst, &mut buf, &mut done, total);
+    ctx.progress(None);
+    r
+}
+
+fn copy_with_progress(
+    ctx: &JobCtx,
+    from: &Path,
+    to: &Path,
+    buf: &mut [u8],
+    done: &mut u64,
+    total: u64,
+) -> Result<()> {
+    let mut r = File::open(from).with_context(|| format!("Kann {} nicht lesen", from.display()))?;
+    let mut w = File::create(to).with_context(|| format!("Kann {} nicht anlegen", to.display()))?;
+    loop {
+        let n = r.read(buf)?;
+        if n == 0 {
+            return Ok(());
+        }
+        w.write_all(&buf[..n])?;
+        // Auch mitten in großen Dateien (install.wim) abbrechbar; der halbe Arbeitsordner
+        // wird beim nächsten Einlesen ohnehin neu angelegt.
+        ctx.check_cancel()?;
+        *done += n as u64;
+        if total > 0 {
+            ctx.progress(Some(*done as f32 / total as f32));
+        }
+    }
 }
 
 fn collect_files(

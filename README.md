@@ -39,6 +39,8 @@ Windows SmartScreen beim ersten Start warnen. Prüfsumme kontrollieren:
 
 1. **Quell-ISO** wählen (oder ins Fenster ziehen). Arbeitsordner und Ziel-ISO werden vorbelegt.
 2. **ISO einlesen**: Die ISO wird eingebunden, ihr Inhalt in `<Arbeitsordner>\iso` kopiert und die Editionen angezeigt.
+   Lässt sich die ISO am Ort nicht einbinden (z. B. auf Ordnerfreigaben von VMs oder als komprimierte Datei), wird
+   sie zuerst in den Arbeitsordner kopiert und die Kopie danach wieder gelöscht.
 3. **Editionen** anhaken, die erhalten bleiben sollen.
 4. **Updates** suchen lassen („Updates im Microsoft Update Catalog suchen“, Auswahl anhaken, „Ausgewählte
    herunterladen und hinzufügen“) und/oder eigene Dateien hinzufügen (Schaltfläche oder Drag & Drop), mit ▲/▼ sortieren:
