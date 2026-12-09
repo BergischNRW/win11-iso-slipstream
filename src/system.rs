@@ -26,6 +26,11 @@ pub fn ensure_windows() -> Result<()> {
 /// so lassen sich DISM-Parameter in der dokumentierten Form `/Key:"Pfad"` übergeben.
 pub fn run(ctx: &JobCtx, program: &str, raw: &[String], log_output: bool) -> Result<Output> {
     ctx.log(format!("> {} {}", program, raw.join(" ")));
+    exec(ctx, program, raw, log_output)
+}
+
+/// Wie [`run`], aber ohne die Befehlszeile zu protokollieren (der Aufrufer protokolliert selbst).
+fn exec(ctx: &JobCtx, program: &str, raw: &[String], log_output: bool) -> Result<Output> {
     let mut cmd = Command::new(program);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -200,24 +205,57 @@ fn parse_percent(line: &str) -> Option<f32> {
         .map(|v| (v / 100.0).clamp(0.0, 1.0))
 }
 
-/// Führt ein PowerShell-Skript aus (als -EncodedCommand, damit Quoting kein Thema ist).
+/// Führt ein PowerShell-Skript aus. Das Skript geht im Klartext als `-Command` an PowerShell
+/// (nach den Windows-Regeln gequotet) und steht Zeile für Zeile lesbar im Protokoll.
 pub fn powershell(ctx: &JobCtx, script: &str) -> Result<Output> {
-    // Ohne diese Zeile schreibt PowerShell Fortschrittsmeldungen als CLIXML nach stderr.
-    let script = format!("$ProgressPreference = 'SilentlyContinue'\n{script}");
-    let utf16: Vec<u8> = script
-        .encode_utf16()
-        .flat_map(|u| u.to_le_bytes())
-        .collect();
+    // Ohne die erste Zeile schreibt PowerShell Fortschrittsmeldungen als CLIXML nach stderr;
+    // die zweite sorgt dafür, dass Umlaute in Meldungen als UTF-8 ankommen (sonst OEM-Codepage).
+    let script = format!(
+        "$ProgressPreference = 'SilentlyContinue'\n\
+         [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n\
+         {script}"
+    );
+    ctx.log(
+        "> powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command <Skript>:",
+    );
+    for l in script.lines().filter(|l| !l.trim().is_empty()) {
+        ctx.log(format!("    | {l}"));
+    }
     let args = [
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-EncodedCommand",
-        &base64(&utf16),
-    ]
-    .map(String::from);
-    run(ctx, "powershell.exe", &args, true)
+        "-NoProfile".to_string(),
+        "-NonInteractive".to_string(),
+        "-ExecutionPolicy".to_string(),
+        "Bypass".to_string(),
+        "-Command".to_string(),
+        win_quote(&script),
+    ];
+    exec(ctx, "powershell.exe", &args, true)
+}
+
+/// Quotet ein Argument für die Windows-Befehlszeile (Regeln von CommandLineToArgvW / MSVC-CRT):
+/// `"` wird zu `\"`, Backslashes direkt vor einem `"` und am Ende werden verdoppelt.
+pub fn win_quote(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                out.extend(std::iter::repeat_n('\\', backslashes));
+                out.push(c);
+                backslashes = 0;
+            }
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
+    out.push('"');
+    out
 }
 
 pub fn ps_quote(p: &Path) -> String {
@@ -386,38 +424,81 @@ pub fn human(bytes: u64) -> String {
     }
 }
 
-fn base64(data: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut s = String::with_capacity(data.len().div_ceil(3) * 4);
-    for c in data.chunks(3) {
-        let n = (c[0] as u32) << 16
-            | (*c.get(1).unwrap_or(&0) as u32) << 8
-            | *c.get(2).unwrap_or(&0) as u32;
-        s.push(T[(n >> 18) as usize & 63] as char);
-        s.push(T[(n >> 12) as usize & 63] as char);
-        s.push(if c.len() > 1 {
-            T[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        s.push(if c.len() > 2 {
-            T[n as usize & 63] as char
-        } else {
-            '='
-        });
-    }
-    s
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Zerlegt eine Befehlszeile nach den Regeln von CommandLineToArgvW (für Argumente ab dem zweiten).
+    fn split_windows(line: &str) -> Vec<String> {
+        let (mut args, mut cur, mut quoted, mut any) = (Vec::new(), String::new(), false, false);
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            if c == '\\' {
+                let start = i;
+                while i < chars.len() && chars[i] == '\\' {
+                    i += 1;
+                }
+                let n = i - start;
+                if i < chars.len() && chars[i] == '"' {
+                    cur.extend(std::iter::repeat_n('\\', n / 2));
+                    if n % 2 == 1 {
+                        cur.push('"');
+                        i += 1;
+                    }
+                } else {
+                    cur.extend(std::iter::repeat_n('\\', n));
+                }
+                any = true;
+                continue;
+            }
+            match c {
+                '"' => {
+                    quoted = !quoted;
+                    any = true;
+                }
+                ' ' | '\t' if !quoted => {
+                    if any {
+                        args.push(std::mem::take(&mut cur));
+                        any = false;
+                    }
+                }
+                _ => {
+                    cur.push(c);
+                    any = true;
+                }
+            }
+            i += 1;
+        }
+        if any {
+            args.push(cur);
+        }
+        args
+    }
+
     #[test]
-    fn base64_works() {
-        assert_eq!(base64(b"Man"), "TWFu");
-        assert_eq!(base64(b"Ma"), "TWE=");
-        assert_eq!(base64(b"M"), "TQ==");
+    fn windows_quoting_round_trips() {
+        let samples = [
+            "",
+            "einfach",
+            "mit Leerzeichen",
+            "a\"b",
+            "C:\\Pfad mit\\",
+            "C:\\Pfad\\\"x",
+            "\\\\server\\share\\",
+            "Write-Output \"LAUFWERK=$l\"\nthrow \"Prüfsumme falsch: $h\"",
+            "@{ 'updateIDs' = '[{\"size\":0,\"uidInfo\":\"x\"}]' }",
+            "O\u{2019}Brien\t'x''y'",
+        ];
+        for s in samples {
+            let line = format!("-Command {}", win_quote(s));
+            assert_eq!(
+                split_windows(&line),
+                vec!["-Command".to_string(), s.to_string()],
+                "{s:?}"
+            );
+        }
     }
 
     #[test]

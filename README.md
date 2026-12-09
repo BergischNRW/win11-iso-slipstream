@@ -144,6 +144,10 @@ Die .exe samt Prüfsumme liegt danach als Artefakt am Lauf.
 Abhängigkeiten und Build-Ergebnisse werden zwischengespeichert (`actions/cache`, Schlüssel: Rust-Version +
 `Cargo.lock`). Releases über ein Tag bauen ohne Cache von Grund auf neu.
 
+Dependabot (`.github/dependabot.yml`) prüft jeden Montag die Rust-Abhängigkeiten und die GitHub Actions und öffnet
+für neue Versionen Pull Requests, die der Workflow automatisch baut und testet. Die Rust-Version selbst
+(`RUST_VERSION` in `build.yml`) wird nicht überwacht und von Hand angehoben.
+
 Neue Version veröffentlichen:
 
 1. `version` in `Cargo.toml` erhöhen (z. B. `0.2.0`), `cargo build` ausführen (aktualisiert `Cargo.lock`), committen.

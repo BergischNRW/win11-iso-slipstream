@@ -1,0 +1,36 @@
+# Dependabot prüft wöchentlich, ob neuere Versionen der Abhängigkeiten vorliegen, und öffnet dafür
+# Pull Requests. Der Workflow build.yml baut und testet jeden dieser Pull Requests automatisch.
+version: 2
+updates:
+  # Rust-Crates aus Cargo.toml / Cargo.lock
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "Europe/Berlin"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "Abhängigkeiten"
+    groups:
+      # Patch-Updates gesammelt in einem Pull Request. Alles andere einzeln – bei 0.x-Crates wie egui
+      # (0.38 → 0.39) ist schon der zweite Stellenwert ein Sprung mit möglichen API-Änderungen.
+      cargo-patch:
+        update-types:
+          - "patch"
+
+  # GitHub Actions in .github/workflows (actions/checkout, actions/cache, …)
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "Europe/Berlin"
+    commit-message:
+      prefix: "CI"
+    groups:
+      actions:
+        patterns:
+          - "*"
