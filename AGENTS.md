@@ -137,6 +137,10 @@ anderen Systemen sind nur Kompilieren, Tests und der CLI-Befehl `build-iso` sinn
 3. Annotiertes Tag `vX.Y.Z` setzen und pushen. Die CI prüft Tag gegen `Cargo.toml`, baut ohne Cache und legt das
    GitHub-Release mit exe und SHA-256-Datei an.
 
+**Versionsregel (Vorgabe des Maintainers):** Patch-Versionen `vX.Y.Z` mit Z > 0 veröffentlicht die CI als
+**Pre-Release**, nur `vX.Y.0` als volles Release. Das Programm-Update fragt `releases/latest` ab und bietet daher nur
+volle Releases an.
+
 Das Repository nutzt das SHA-256-Objektformat; `actions/checkout` ab v6.0.3 kommt damit zurecht. Dependabot prüft
 montags Cargo und GitHub Actions; die Rust-Version in `build.yml` wird von Hand angehoben.
 

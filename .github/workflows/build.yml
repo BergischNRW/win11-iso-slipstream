@@ -1,5 +1,6 @@
 # Baut win11-iso-slipstream bei jedem Push und Pull Request (Formatierung, Tests, Clippy, Windows-.exe).
 # Ein Tag v<Version> (z. B. v0.2.0, muss zur Version in Cargo.toml passen) erzeugt zusätzlich ein GitHub-Release.
+# Patch-Versionen (X.Y.Z mit Z > 0) werden als Pre-Release veröffentlicht; das Programm-Update bietet sie nicht an.
 name: Build
 
 on:
@@ -114,7 +115,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           ls -l dist
+          # Patch-Versionen (vX.Y.Z mit Z > 0) als Pre-Release, nur X.Y.0 als volles Release
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.([0-9]+)$ ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME hat nicht die Form vX.Y.Z"
+            exit 1
+          fi
+          art=()
+          if [ "${BASH_REMATCH[1]}" != "0" ]; then
+            art=(--prerelease)
+            echo "Patch-Version: wird als Pre-Release veröffentlicht"
+          fi
           gh release create "$GITHUB_REF_NAME" dist/* \
             --repo "$GITHUB_REPOSITORY" \
             --title "Win11 ISO Slipstream $GITHUB_REF_NAME" \
-            --generate-notes
+            --generate-notes "${art[@]}"

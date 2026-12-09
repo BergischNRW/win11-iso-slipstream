@@ -58,8 +58,8 @@ Die Oberfläche folgt automatisch der Windows-Einstellung für helle bzw. dunkle
 (Protokoll: Cascadia Mono bzw. Consolas) aus dem Windows-Schriftordner; sie ist nicht im Programm enthalten.
 
 **Programm-Update**
-- Beim Start prüft das Programm im Hintergrund, ob es auf GitHub ein neueres Release gibt (Vorabversionen werden
-  ignoriert). Wenn ja, erscheint oben ein Hinweis mit „Herunterladen und neu starten“.
+- Beim Start prüft das Programm im Hintergrund, ob es auf GitHub ein neueres Release gibt. Vorabversionen
+  (Pre-Releases, dazu gehören alle Patch-Versionen X.Y.Z mit Z > 0) werden ignoriert. Wenn ja, erscheint oben ein Hinweis mit „Herunterladen und neu starten“.
 - Das Programm lädt dann die exe und ihre `.sha256` aus dem Release, vergleicht die Prüfsumme, ersetzt sich selbst
   (die alte Datei wird kurz zu `<Name>.old` und danach gelöscht) und startet die neue Version.
 - Die Prüfsumme stammt aus demselben Release wie die exe. Sie erkennt beschädigte Downloads, schützt aber **nicht**
@@ -167,6 +167,10 @@ Neue Version veröffentlichen:
 1. `version` in `Cargo.toml` erhöhen (z. B. `0.2.0`), `cargo build` ausführen (aktualisiert `Cargo.lock`), committen.
 2. Tag setzen und pushen: `git tag v0.2.0` und `git push origin main v0.2.0`.
 3. Der Workflow prüft, ob Tag und `Cargo.toml` übereinstimmen, baut und legt das Release mit .exe und Prüfsumme an.
+
+Patch-Versionen (`vX.Y.Z` mit Z > 0, z. B. `v0.3.1`) erscheinen als **Pre-Release**, nur `vX.Y.0` als volles
+Release. Das Programm-Update bietet ausschließlich volle Releases an; Patch-Versionen gibt es nur über die
+Release-Seite.
 
 ## Teststand
 
