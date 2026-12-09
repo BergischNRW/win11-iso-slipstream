@@ -25,18 +25,22 @@ Diese Punkte nicht ohne ausdrücklichen Auftrag ändern:
 - **Minimale Abhängigkeiten**: anyhow, eframe, rfd (Build: embed-manifest, embed-resource). Neue Crates nur mit
   gutem Grund.
 - Die Oberfläche folgt der **Windows-Einstellung hell/dunkel** (`ThemePreference::System`), ohne eigenen Schalter.
+- **Programm-Update** (`src/update.rs`): Beim Start Abfrage von `releases/latest` (keine Vorabversionen), Angebot im
+  Hinweisbalken, Prüfung per `.sha256` aus demselben Release, Selbsttausch über `<exe>.old`, abschaltbar mit
+  `--no-update-check`. Bewusste Entscheidung: kein Signaturschutz gegen manipulierte Releases (bekanntes Restrisiko).
 
 ## Aufbau
 
 | Datei | Inhalt |
 |---|---|
-| `src/main.rs` | Start der GUI bzw. CLI (`build-iso`, `run`, `search`; Aufrufe im Kopfkommentar) |
+| `src/main.rs` | Start der GUI (optional `--no-update-check`) bzw. CLI (`build-iso`, `run`, `search`) |
 | `src/gui.rs` | Oberfläche: Schriften, Palette Hell/Dunkel, Abschnitte, Ausblendverlauf beim Scrollen |
 | `src/job.rs` | Abläufe Einlesen/Suchen/Herunterladen/Aktualisieren im Hintergrund-Thread, Events per mpsc |
 | `src/dism.rs` | dism.exe-Aufrufe (`/English`, Argumente als `/Key:"Pfad"`) |
 | `src/system.rs` | Prozess-Runner, PowerShell, Quoting, ISO einbinden, Kopieren |
 | `src/catalog.rs` | Suche im Microsoft Update Catalog (wertet die HTML-Seiten aus, keine offizielle API) |
 | `src/download.rs` | Download per aria2 (Fallback curl), Prüfsummen, erlaubte Hosts |
+| `src/update.rs` | Programm-Update über GitHub-Releases (Prüfen, Laden, SHA-256, Selbsttausch, Neustart) |
 | `src/iso.rs` | ISO-Writer: ISO 9660 + UDF 1.02 + El Torito (BIOS und UEFI) |
 | `build.rs` | Admin-Manifest und Programm-Icon (`assets/`) |
 
@@ -80,6 +84,11 @@ anderen Systemen sind nur Kompilieren, Tests und der CLI-Befehl `build-iso` sinn
   - DISM und das Einbinden der ISO laufen mit `run`/`exec` und werden nie hart beendet, weil sonst Mounts hängen bleiben.
   - Downloads, Katalogabruf und Prüfsummen laufen mit `run_killable`/`powershell_killable` und sind abbrechbar.
 - Prozesse starten mit `CREATE_NO_WINDOW`; die exe fordert per Manifest Administratorrechte an.
+- **Programmsuche:** Windows durchsucht bei `Command::new("name.exe")` zuerst den Ordner der laufenden exe. Deshalb
+  Systemprogramme immer über `system::system_exe` bzw. `system::powershell_exe` (voller Pfad in
+  `%SystemRoot%\System32`) starten, nie über den bloßen Namen.
+- **Selbst-Update:** Version nur aus der GitHub-Weiterleitung des eigenen Repos und nur als `X.Y.Z`; nur aufwärts.
+  Beim Tausch muss am Originalpfad immer eine startfähige exe liegen (Rückbenennung mit Wiederholung).
 
 ## egui/eframe 0.38 – Stolperfallen
 

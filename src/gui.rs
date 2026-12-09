@@ -4,6 +4,7 @@ use crate::catalog::{Kind, Offer};
 use crate::dism::{Edition, ImageInfo};
 use crate::job::{self, AnalyzeConfig, BuildConfig, DownloadConfig, Event, SearchConfig};
 use crate::system::human;
+use crate::update;
 use eframe::egui::{
     self, Color32, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle, Theme,
 };
@@ -14,7 +15,8 @@ use std::sync::mpsc::{Receiver, channel};
 
 const TITLE: &str = "Win11 ISO Slipstream";
 
-pub fn run() -> anyhow::Result<()> {
+pub fn run(update_check: bool) -> anyhow::Result<()> {
+    update::spawn_cleanup();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
@@ -35,6 +37,7 @@ pub fn run() -> anyhow::Result<()> {
             apply_style(&cc.egui_ctx);
             Ok(Box::new(App {
                 semibold,
+                update_rx: (update_check && cfg!(windows)).then(update::spawn_check),
                 ..Default::default()
             }))
         }),
@@ -365,6 +368,19 @@ struct App {
     result: Option<Result<String, String>>,
     /// Windows-Schrift Segoe UI Semibold wurde geladen
     semibold: bool,
+
+    /// Programm-Update: Nachrichten des Prüf- bzw. Lade-Threads
+    update_rx: Option<Receiver<update::Msg>>,
+    update: UpdateState,
+}
+
+/// Zustand des Programm-Updates (Hinweisbalken oben im Fenster).
+#[derive(Clone, PartialEq, Debug)]
+enum UpdateState {
+    None,
+    Available(String),
+    Installing(String),
+    Failed(String, String),
 }
 
 impl Default for App {
@@ -394,6 +410,8 @@ impl Default for App {
             progress: None,
             result: None,
             semibold: false,
+            update_rx: None,
+            update: UpdateState::None,
         }
     }
 }
@@ -401,6 +419,146 @@ impl Default for App {
 impl App {
     fn busy(&self) -> bool {
         self.phase != Phase::Idle
+    }
+
+    fn updating(&self) -> bool {
+        matches!(self.update, UpdateState::Installing(_))
+    }
+
+    /// Nachrichten der Update-Prüfung bzw. des Update-Downloads abholen.
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.update_rx.take() else {
+            return;
+        };
+        loop {
+            match rx.try_recv() {
+                Ok(update::Msg::Info(l)) => self.log.push(l),
+                Ok(update::Msg::Available(v)) => {
+                    self.log.push(format!(
+                        "Programm-Update: Version {v} verfügbar (installiert {})",
+                        update::CURRENT
+                    ));
+                    self.update = UpdateState::Available(v);
+                }
+                Ok(update::Msg::Installed(exe)) => {
+                    let version = match &self.update {
+                        UpdateState::Installing(v) => v.clone(),
+                        _ => String::new(),
+                    };
+                    match update::restart(&exe) {
+                        Ok(()) => {
+                            self.log
+                                .push("Programm-Update: neue Version gestartet".into());
+                            self.update = UpdateState::None;
+                            self.close_after_job = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        Err(e) => {
+                            let e = format!(
+                                "{e:#} – die neue Version ist installiert und startet beim nächsten Aufruf"
+                            );
+                            self.log.push(format!("Programm-Update: {e}"));
+                            self.update = UpdateState::Failed(version, e);
+                        }
+                    }
+                    return;
+                }
+                Ok(update::Msg::Failed(e)) => {
+                    self.log
+                        .push(format!("Programm-Update fehlgeschlagen: {e}"));
+                    let version = match &self.update {
+                        UpdateState::Installing(v) => v.clone(),
+                        _ => String::new(),
+                    };
+                    self.update = UpdateState::Failed(version, e);
+                    return;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if self.updating() {
+                        self.update = UpdateState::Failed(
+                            String::new(),
+                            "Update-Vorgang unerwartet beendet".into(),
+                        );
+                    }
+                    return;
+                }
+            }
+        }
+        self.update_rx = Some(rx);
+        // Thread läuft noch: regelmäßig nachsehen, auch ohne Benutzereingabe
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    }
+
+    /// Hinweisbalken für das Programm-Update (nur sichtbar, wenn es etwas zu melden gibt).
+    fn update_banner(&mut self, ui: &mut egui::Ui) {
+        if self.update == UpdateState::None {
+            return;
+        }
+        let p = pal(ui);
+        egui::Frame::new()
+            .fill(p.card)
+            .stroke(Stroke::new(1.5, p.accent))
+            .corner_radius(8.0)
+            .inner_margin(CARD_MARGIN)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                match self.update.clone() {
+                    UpdateState::None => {}
+                    UpdateState::Available(v) => {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Neue Version {v} verfügbar (installiert: {})",
+                                update::CURRENT
+                            ))
+                            .color(p.accent),
+                        );
+                        ui.horizontal(|ui| {
+                            let busy = self.busy();
+                            let install = ui
+                                .add_enabled(
+                                    !busy,
+                                    egui::Button::new("Herunterladen und neu starten"),
+                                )
+                                .on_disabled_hover_text("Erst nach dem laufenden Vorgang möglich");
+                            if install.clicked() {
+                                self.log.push(format!("Programm-Update auf Version {v} gestartet"));
+                                self.update_rx = Some(update::spawn_install(v.clone()));
+                                self.update = UpdateState::Installing(v.clone());
+                            }
+                            if ui.button("Später").clicked() {
+                                self.update = UpdateState::None;
+                            }
+                            ui.hyperlink_to("Was ist neu?", update::release_page(&v));
+                        });
+                        hint(
+                            ui,
+                            "Die Prüfsumme aus dem Release wird kontrolliert. Das Programm ersetzt sich selbst und startet neu.",
+                        );
+                    }
+                    UpdateState::Installing(v) => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(format!("Version {v} wird geladen und geprüft …"));
+                        });
+                    }
+                    UpdateState::Failed(v, e) => {
+                        ui.label(
+                            egui::RichText::new(format!("✖ Programm-Update fehlgeschlagen: {e}"))
+                                .color(p.err),
+                        );
+                        ui.horizontal(|ui| {
+                            if !v.is_empty() {
+                                ui.hyperlink_to("Release-Seite öffnen", update::release_page(&v));
+                            }
+                            if ui.button("Schließen").clicked() {
+                                self.update = UpdateState::None;
+                            }
+                        });
+                    }
+                }
+            });
+        ui.add_space(SECTION_GAP);
     }
 
     fn reset_analysis(&mut self) {
@@ -674,10 +832,20 @@ impl eframe::App for App {
     /// Läuft vor jedem `ui()` und auch bei minimiertem Fenster (dann ohne `ui()`).
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
+        self.poll_update(ctx);
 
         // Fenster schließen während eines Vorgangs: beim ersten Mal sauber abbrechen (aria2
         // beenden, DISM-Schritt zu Ende führen, Image freigeben) und danach schließen.
         // Ein zweiter Schließwunsch schließt sofort (Notausstieg, falls ein Schritt hängt).
+        if ctx.input(|i| i.viewport().close_requested()) && self.updating() {
+            // Während des Updates (Laden, Tausch der exe) das erste Schließen abfangen; danach
+            // schließt das Programm von selbst. Ein zweites Schließen beendet sofort.
+            if !self.close_after_job {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.close_after_job = true;
+            }
+            return;
+        }
         if ctx.input(|i| i.viewport().close_requested()) && self.busy() {
             if self.close_after_job {
                 return;
@@ -686,7 +854,7 @@ impl eframe::App for App {
             self.cancel.store(true, Ordering::Relaxed);
             self.close_after_job = true;
         }
-        if self.close_after_job && !self.busy() {
+        if self.close_after_job && !self.busy() && !self.updating() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
@@ -703,7 +871,7 @@ impl eframe::App for App {
                 .filter(|p| !p.as_os_str().is_empty())
                 .collect()
         });
-        if !dropped.is_empty() && !self.busy() {
+        if !dropped.is_empty() && !self.busy() && !self.updating() {
             for p in &dropped {
                 if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("iso")) {
                     self.set_source(p.clone());
@@ -734,7 +902,8 @@ impl eframe::App for App {
                     );
                 }
                 ui.add_space(10.0);
-                let busy = self.busy();
+                self.update_banner(ui);
+                let busy = self.busy() || self.updating();
                 ui.add_enabled_ui(!busy, |ui| {
                     self.section_source(ui, ctx);
                     ui.add_space(SECTION_GAP);
@@ -745,7 +914,8 @@ impl eframe::App for App {
                     self.section_options(ui);
                 });
                 ui.add_space(20.0);
-                self.section_actions(ui, ctx);
+                let updating = self.updating();
+                ui.add_enabled_ui(!updating, |ui| self.section_actions(ui, ctx));
             });
             scroll_fade(ui, &out, ui.visuals().panel_fill, 48.0);
         });

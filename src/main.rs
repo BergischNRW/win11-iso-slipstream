@@ -1,7 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 //! Win11 ISO Slipstream
 //!
-//! Ohne Argumente startet die Oberfläche. Für Tests und Automatisierung gibt es zusätzlich:
+//! Ohne Argumente startet die Oberfläche; sie prüft beim Start, ob es auf GitHub eine neuere
+//! Version gibt. `--no-update-check` schaltet das ab. Für Tests und Automatisierung gibt es zusätzlich:
 //!
 //! ```text
 //! win11-iso-slipstream build-iso <Quellordner> <Ziel.iso> [--label NAME] [--efi-noprompt]
@@ -20,6 +21,7 @@ mod gui;
 mod iso;
 mod job;
 mod system;
+mod update;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -30,8 +32,9 @@ fn main() -> ExitCode {
         Some("build-iso") => cli_build_iso(&args[1..]),
         Some("run") => cli_run(&args[1..]),
         Some("search") => cli_search(&args[1..]),
+        Some("--no-update-check") if args.len() == 1 => gui::run(false),
         Some(other) => Err(anyhow::anyhow!("Unbekannter Befehl: {other}")),
-        None => gui::run(),
+        None => gui::run(true),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -55,6 +55,15 @@ Ist ein Knopf ausgegraut, steht beim Überfahren und daneben, was noch fehlt.
 Die Oberfläche folgt automatisch der Windows-Einstellung für helle bzw. dunkle Apps. Als Schrift dient Segoe UI
 (Protokoll: Cascadia Mono bzw. Consolas) aus dem Windows-Schriftordner; sie ist nicht im Programm enthalten.
 
+**Programm-Update**
+- Beim Start prüft das Programm im Hintergrund, ob es auf GitHub ein neueres Release gibt (Vorabversionen werden
+  ignoriert). Wenn ja, erscheint oben ein Hinweis mit „Herunterladen und neu starten“.
+- Das Programm lädt dann die exe und ihre `.sha256` aus dem Release, vergleicht die Prüfsumme, ersetzt sich selbst
+  (die alte Datei wird kurz zu `<Name>.old` und danach gelöscht) und startet die neue Version.
+- Die Prüfsumme stammt aus demselben Release wie die exe. Sie erkennt beschädigte Downloads, schützt aber **nicht**
+  gegen ein manipuliertes Release.
+- Abschalten: Programm mit `--no-update-check` starten, z. B. über eine Verknüpfung.
+
 **Update-Suche**
 - Quelle ist der [Microsoft Update Catalog](https://www.catalog.update.microsoft.com). Er hat keine offizielle
   Schnittstelle; das Tool wertet die Suchseite aus. Ändert Microsoft den Seitenaufbau, kann die Suche ausfallen –
