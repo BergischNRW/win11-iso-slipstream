@@ -3930,7 +3930,7 @@ dependencies = [
 
 [[package]]
 name = "win11-iso-slipstream"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "eframe",
