@@ -30,9 +30,9 @@ Windows SmartScreen beim ersten Start warnen. Prüfsumme kontrollieren:
 
 | | |
 |---|---|
-| Betriebssystem | Windows 10/11 (DISM ist Bestandteil von Windows) |
+| Betriebssystem | Windows 10/11 (DISM ist Bestandteil von Windows; ist das Windows ADK installiert, nutzt das Tool dessen DISM API) |
 | Rechte | Administrator (das Programm fordert sie beim Start an) |
-| Speicherplatz | ca. das Dreifache der ISO-Größe im Arbeitsordner |
+| Speicherplatz | ca. das Dreifache der ISO-Größe im Arbeitsordner, mit großen kumulativen Updates mehr (im Test belegte das Einspielen eines LCU von 4,7 GB bis zu 26 GB; unter 30 GB frei warnt das Tool) |
 | Unterstützte ISOs | Windows 11 (install.wim oder install.esd; geteilte install.swm nicht) |
 
 ## Bedienung
@@ -57,7 +57,8 @@ und schlägt in diesem Fall `C:\ISO-Arbeitsordner` vor. Erkannt werden Netzwerkp
 OneDrive-Ordner aus den Umgebungsvariablen `OneDrive*` und Ordner mit Attributen des Windows-Cloud-Filters (andere
 Cloud-Dienste). Über einen Laufwerksbuchstaben verbundene Netzlaufwerke erkennt es nicht.
 
-Protokolle: `protokoll.log` (Programm) und `dism.log` (DISM) im Arbeitsordner.
+Protokolle: `protokoll.log` (Programm) und `dism.log` (DISM) im Arbeitsordner. DISM legt seine Arbeitsdateien in
+`<Arbeitsordner>\scratch` ab.
 
 Ist ein Knopf ausgegraut, steht beim Überfahren und daneben, was noch fehlt.
 
@@ -95,24 +96,33 @@ Die Oberfläche folgt automatisch der Windows-Einstellung für helle bzw. dunkle
   `dism /Unmount-Image /MountDir:<Arbeitsordner>\mount /Discard` und `dism /Cleanup-Mountpoints` ausführen
   und den Lauf neu starten.
 - Virenscanner und Windows-Suche greifen auf den eingebundenen Mount-Ordner zu und bremsen DISM. Es ist hilfreich,
-  den Arbeitsordner (mit Freigabe der IT) vom Echtzeitschutz und von der Indizierung auszunehmen.
+  den Arbeitsordner (mit Freigabe der IT) vom Echtzeitschutz und von der Indizierung auszunehmen. Weil DISM seine
+  Arbeitsdateien ebenfalls dort ablegt, genügt dafür ein einziger Ausschluss.
+- „Abbrechen“ wirkt beim Einbinden nach kurzer Zeit. Ein Update, das gerade eingespielt wird, bricht DISM nur in
+  manchen Phasen ab, sonst läuft es zu Ende (im Test bis zu 22 Minuten). Hart beendet wird DISM nie, das würde das
+  eingebundene Image beschädigen. Danach verwirft das Tool die Änderungen an der Edition und hängt sie aus.
 - Bei Windows 11 ab 24H2 mit Checkpoint-Updates das Checkpoint-Update **vor** dem aktuellen kumulativen Update
   in die Liste stellen. Das Tool spielt jede Datei einzeln aus einem eigenen Ordner ein, weil DISM sonst beim
   Durchsuchen des Ordners an MSU-Dateien über 4 GiB scheitert (`0x80070057`, „file too big“).
 
 ## Ablauf intern
 
-| Schritt | Befehl |
+DISM wird über die **DISM API** (`dismapi.dll`) angesprochen: aus dem Windows ADK, falls installiert, sonst aus
+`System32`. Jeder Schritt läuft in einem eigenen Hilfsprozess (das Programm startet sich selbst mit `dism-api …`),
+damit ein Fehler in der DLL die Oberfläche nicht mitreißt. Nur der Export läuft weiter über `dism.exe`, weil die API
+dafür keine Funktion hat. Die Tabelle nennt die entsprechenden dism.exe-Befehle zum Nachvollziehen.
+
+| Schritt | Befehl (API-Funktion) |
 |---|---|
 | ISO einbinden | `Mount-DiskImage` (PowerShell), Inhalt kopieren, `Dismount-DiskImage` |
-| Editionen lesen | `dism /Get-WimInfo /WimFile:…` |
+| Editionen lesen | `dism /Get-WimInfo /WimFile:…` (`DismGetImageInfo`) |
 | Editionen behalten / ESD → WIM | `dism /Export-Image /SourceImageFile:install.(esd\|wim) /SourceIndex:n /DestinationImageFile:install_neu.wim /Compress:max /CheckIntegrity` |
-| Je Edition einbinden | `dism /Mount-Image /ImageFile:install.wim /Index:n /MountDir:…` |
-| OS-Updates | `dism /Image:… /Add-Package /PackagePath:…` (je Datei, in Listenreihenfolge) |
-| Aufräumen | `dism /Image:… /Cleanup-Image /StartComponentCleanup /ResetBase` |
-| .NET 3.5 | `dism /Image:… /Enable-Feature /FeatureName:NetFx3 /All /LimitAccess /Source:…\sources\sxs` |
-| .NET-Updates | `dism /Image:… /Add-Package /PackagePath:…` (Dateien mit `-ndp` im Namen) |
-| Speichern | `dism /Unmount-Image /MountDir:… /Commit` (bei Fehler `/Discard`) |
+| Je Edition einbinden | `dism /Mount-Image /ImageFile:install.wim /Index:n /MountDir:…` (`DismMountImage`) |
+| OS-Updates | `dism /Image:… /Add-Package /PackagePath:…` (`DismAddPackage`, je Datei, in Listenreihenfolge) |
+| Aufräumen | `dism /Image:… /Cleanup-Image /StartComponentCleanup /ResetBase` (`_DismCleanImage`, nicht dokumentiert) |
+| .NET 3.5 | `dism /Image:… /Enable-Feature /FeatureName:NetFx3 /All /LimitAccess /Source:…\sources\sxs` (`DismEnableFeature`) |
+| .NET-Updates | `dism /Image:… /Add-Package /PackagePath:…` (`DismAddPackage`, Dateien mit `-ndp` im Namen) |
+| Speichern | `dism /Unmount-Image /MountDir:… /Commit` (`DismUnmountImage`, bei Fehler verwerfen) |
 | Verkleinern | alle Indexe erneut per `/Export-Image` in eine neue install.wim |
 | ISO schreiben | eigener Writer (siehe unten) |
 
@@ -122,7 +132,8 @@ Vorgänge, danach scheitert jede Bereinigung mit `0x800f0806` (im Test bestätig
 Tool am Dateinamen (`-ndp`, z. B. `…-x64-ndp481_….msu`) und spielt sie automatisch nach .NET 3.5 ein.
 Meldet die Bereinigung trotzdem `0x800f0806`, wird das wie in Microsofts Beispielskript nur als Warnung
 protokolliert. Updates, die für eine Edition nicht zutreffen (`0x800f081e`), werden protokolliert und übersprungen.
-Nach jedem eingespielten Update vergleicht das Tool die Paketliste des Images (`dism /Get-Packages`) mit dem Stand
+Nach jedem eingespielten Update vergleicht das Tool die Paketliste des Images (`DismGetPackages`; anders als
+`dism /Get-Packages` enthält sie auch die Features-on-Demand-Pakete) mit dem Stand
 davor und protokolliert neue, geänderte und entfernte Pakete (höchstens 20 Zeilen, Rest als Anzahl). Bleibt die Liste
 unverändert, erscheint ein Hinweis: DISM meldet auch dann „erfolgreich“, wenn ein Update bereits enthalten oder laut
 Update-Metadaten nicht zutreffend ist. Kann die Paketliste nicht gelesen werden, gibt es nur eine Warnung, der Lauf geht weiter.
@@ -185,6 +196,7 @@ Release-Seite.
 |---|---|
 | ISO-Writer | Win11-26H2-ISO (DE) neu gebaut: unter macOS und Windows als UDF eingebunden, alle 1067 Dateien bitgleich; Boot in QEMU (BIOS, UEFI, UEFI ohne Tastendruck) bis zum Windows-Setup |
 | DISM-Ablauf | Windows 11 (ARM64) mit x64-Image, Edition Pro: kumulatives Update 26300.9457 → 26300.9974, .NET 3.5, .NET 4.8.1-Rollup, Bereinigung und neue ISO fehlerfrei; Ergebnis per Paketliste gegengeprüft |
+| DISM API | derselbe Ablauf über die DISM API (Hilfsprozess, DLL aus dem Windows ADK) fehlerfrei; Ergebnis mit dism.exe gegengeprüft (Build 26300.9974, keine ersetzten Pakete übrig, .NET 3.5 „Enable Pending“); Abbruch beim Einbinden greift, verwaiste Einbindung danach aufgeräumt; `install.esd` lesbar |
 | Oberfläche | Windows 11 (ARM64-VM): Einlesen, Update-Suche und Download, Abbruch und Schließen; helle und dunkle Darstellung |
 | Noch offen | Windows-Installation von einer erzeugten ISO bis zum Desktop; Lauf auf x64-Hardware; Darstellung bei Skalierung über 100 % |
 

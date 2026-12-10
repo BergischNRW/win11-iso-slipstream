@@ -262,22 +262,12 @@ fn analyze(ctx: &JobCtx, cfg: &AnalyzeConfig) -> Result<String> {
     let (image, _) = find_install_image(&work.iso)?;
     let image_file = image.file_name().unwrap().to_string_lossy().to_string();
     ctx.step(format!("Editionen aus {image_file} lesen"));
-    let editions = dism::get_wim_info(ctx, &image, &work.root)?;
+    let (editions, info) = dism::read_image(ctx, &image, &work.root)?;
     for e in &editions {
         ctx.log(format!("  Index {}: {}", e.index, e.name));
     }
-    let image_info = match dism::get_image_info(ctx, &image, editions[0].index, &work.root) {
-        Ok(i) => {
-            ctx.log(format!("Windows-Build: {}", i.display()));
-            Some(i)
-        }
-        Err(e) => {
-            ctx.log(format!(
-                "Warnung: Version nicht lesbar ({e:#}) – Update-Suche nicht möglich"
-            ));
-            None
-        }
-    };
+    ctx.log(format!("Windows-Build: {}", info.display()));
+    let image_info = Some(info);
     let n = editions.len();
     ctx.check_cancel()?;
     ctx.send(Event::Analyzed(Analysis {
@@ -309,8 +299,17 @@ fn prepare_work_dir(ctx: &JobCtx, work: &WorkDir, source_iso: &Path) -> Result<(
 
     // Reste eines abgebrochenen Laufs
     if dir_has_entries(&work.mount) {
+        ctx.step("Hängendes Image aus einem früheren Lauf verwerfen");
         ctx.log("Im Mount-Ordner hängt noch ein Image – es wird verworfen");
         let _ = dism::unmount(ctx, &work.mount, false, &work.root);
+        if dir_has_entries(&work.mount) {
+            ctx.log(
+                "Einbindung lässt sich nicht verwerfen – verwaiste Einbindungen werden aufgeräumt",
+            );
+            if let Err(e) = dism::cleanup_mountpoints(ctx, &work.root) {
+                ctx.log(format!("Warnung: {e:#}"));
+            }
+        }
         if dir_has_entries(&work.mount) {
             bail!(
                 "{} ist nicht leer. Bitte in einer Admin-Konsole \"dism /Cleanup-Mountpoints\" ausführen.",
@@ -550,6 +549,16 @@ fn build(ctx: &JobCtx, cfg: &BuildConfig) -> Result<String> {
     }
 
     // 3. Jede Edition einbinden und warten
+    if !packages.is_empty()
+        && let Some(free) = system::free_space(&work.root)
+        && free < dism::UPDATE_SPACE
+    {
+        ctx.log(format!(
+            "Warnung: Auf dem Laufwerk des Arbeitsordners sind nur {} frei. Ein großes kumulatives \
+             Update hat im Test beim Einspielen bis zu 26 GB belegt – bei Platzmangel bricht DISM ab.",
+            human(free)
+        ));
+    }
     if servicing {
         for i in 1..=count {
             ctx.check_cancel()?;
@@ -561,7 +570,17 @@ fn build(ctx: &JobCtx, cfg: &BuildConfig) -> Result<String> {
                     dism::unmount(ctx, &work.mount, true, &work.root)?;
                 }
                 Err(e) => {
-                    ctx.log("Fehler – Änderungen an dieser Edition werden verworfen");
+                    ctx.step(format!(
+                        "Edition {i}/{count}: Änderungen verwerfen und aushängen"
+                    ));
+                    let why = if ctx.is_cancelled() {
+                        "Abgebrochen"
+                    } else {
+                        "Fehler"
+                    };
+                    ctx.log(format!(
+                        "{why} – Änderungen an dieser Edition werden verworfen"
+                    ));
                     if let Err(u) = dism::unmount(ctx, &work.mount, false, &work.root) {
                         ctx.log(format!("Warnung: {u:#}"));
                     }
@@ -772,7 +791,7 @@ fn add_one(
                     }
                     if changes.len() > MAX_CHANGE_LINES {
                         ctx.log(format!(
-                            "  … und {} weitere (vollständig mit „dism /Get-Packages“ prüfbar)",
+                            "  … und {} weitere (dism /Get-Packages zeigt sie ohne die Features-on-Demand-Pakete)",
                             changes.len() - MAX_CHANGE_LINES
                         ));
                     }

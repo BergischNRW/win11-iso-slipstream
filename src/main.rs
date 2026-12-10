@@ -16,6 +16,7 @@
 
 mod catalog;
 mod dism;
+mod dismapi;
 mod download;
 mod gui;
 mod iso;
@@ -32,6 +33,8 @@ fn main() -> ExitCode {
         Some("build-iso") => cli_build_iso(&args[1..]),
         Some("run") => cli_run(&args[1..]),
         Some("search") => cli_search(&args[1..]),
+        // interner Hilfsprozess für die DISM API (siehe dismapi.rs)
+        Some(dismapi::HELPER_CMD) => return dismapi::helper_main(&args[1..]),
         Some("--no-update-check") if args.len() == 1 => gui::run(false),
         Some(other) => Err(anyhow::anyhow!("Unbekannter Befehl: {other}")),
         None => gui::run(true),

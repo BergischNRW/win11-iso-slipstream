@@ -1,8 +1,12 @@
-//! Aufrufe von dism.exe (Befehle wie auf woshub.com/add-updates-into-windows-image).
+//! DISM-Schritte. Einbinden, Aushängen, Updates, .NET 3.5, Bereinigung, Paketliste und
+//! Image-Informationen laufen über die DISM API im Hilfsprozess ([`crate::dismapi`]); nur der
+//! Export (ESD → WIM, Editionen, Verkleinern) bleibt bei dism.exe – dafür hat die API keine Funktion.
 
+use crate::dismapi::{self, ImageRec, Msg};
 use crate::job::JobCtx;
-use crate::system;
+use crate::system::{self, human};
 use anyhow::{Result, bail};
+use std::ffi::OsString;
 use std::path::Path;
 
 /// Paket ist für das Image nicht zutreffend (CBS_E_NOT_APPLICABLE).
@@ -13,18 +17,30 @@ const E_NEED_SSU: i32 = 0x800f0823_u32 as i32;
 const E_SOURCE_MISSING: i32 = 0x800f081f_u32 as i32;
 /// Ausstehende Vorgänge im Image (CBS_E_PENDING) – z. B. ResetBase nach bestimmten Paketen.
 const E_PENDING: i32 = 0x800f0806_u32 as i32;
-/// Neustart erforderlich – bei Offline-Images ohne Bedeutung.
+/// Vom Benutzer abgebrochen (HRESULT_FROM_WIN32(ERROR_CANCELLED)).
+const E_CANCELLED: i32 = 0x800704C7_u32 as i32;
+/// Abgebrochen (HRESULT_FROM_WIN32(ERROR_REQUEST_ABORTED)) – so meldet DismMountImage den Abbruch.
+const E_ABORTED: i32 = 0x800704D3_u32 as i32;
+/// Datenträger voll (HRESULT_FROM_WIN32(ERROR_DISK_FULL)).
+const E_DISK_FULL: i32 = 0x80070070_u32 as i32;
+/// Element nicht gefunden – beim LCU im Test auch die Folge eines vollen Datenträgers.
+const E_NOT_FOUND: i32 = 0x80070490_u32 as i32;
+/// Neustart erforderlich – bei Offline-Images ohne Bedeutung (Exit-Code von dism.exe bzw. HRESULT).
 const REBOOT_REQUIRED: i32 = 3010;
+const REBOOT_REQUIRED_HR: i32 = 0x80070BC2_u32 as i32;
+
+/// Freier Platz, unter dem vor dem Einspielen von Updates gewarnt wird. Gemessen (VM-Test, eine
+/// Edition, LCU 4,7 GB): Einbinden und LCU belegten bis zu 26 GB; dazu etwas Reserve.
+pub const UPDATE_SPACE: u64 = 30 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct Edition {
     pub index: u32,
     pub name: String,
-    pub description: String,
     pub size: String,
 }
 
-/// Ein Paket im eingebundenen Image (`/Get-Packages`).
+/// Ein Paket im eingebundenen Image (Zustand in der Schreibweise von dism.exe).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Package {
     pub identity: String,
@@ -40,33 +56,50 @@ fn arg(key: &str, path: &Path) -> String {
     format!("/{key}:\"{}\"", path.display())
 }
 
+/// dism.exe (nur noch für den Export). Protokoll und Arbeitsdateien wie bei der API im Arbeitsordner.
 fn dism(ctx: &JobCtx, args: Vec<String>, log_dir: &Path) -> Result<system::Output> {
-    dism_run(ctx, args, log_dir, true)
-}
-
-fn dism_run(
-    ctx: &JobCtx,
-    args: Vec<String>,
-    log_dir: &Path,
-    log_output: bool,
-) -> Result<system::Output> {
+    let scratch = log_dir.join("scratch");
+    std::fs::create_dir_all(&scratch)?;
     let mut all = vec![
         "/English".to_string(),
         arg("LogPath", &log_dir.join("dism.log")),
+        arg("ScratchDir", &scratch),
     ];
     all.extend(args);
-    system::run(ctx, &system::system_exe("dism.exe"), &all, log_output)
+    system::run(ctx, &system::system_exe("dism.exe"), &all, true)
 }
 
 fn check(out: &system::Output, what: &str) -> Result<()> {
     match out.code {
         0 | REBOOT_REQUIRED => Ok(()),
-        c => bail!(
-            "{what} fehlgeschlagen (DISM-Code 0x{:08X}){}",
-            c as u32,
-            hint(c)
-        ),
+        c => fail(what, c, "", None),
     }
+}
+
+fn fail(what: &str, code: i32, msg: &str, dir: Option<&Path>) -> Result<()> {
+    if code == E_CANCELLED || code == E_ABORTED {
+        bail!("Vom Benutzer abgebrochen");
+    }
+    let mut text = format!(
+        "{what} fehlgeschlagen (DISM-Code 0x{:08X}){}",
+        code as u32,
+        hint(code)
+    );
+    if !msg.trim().is_empty() {
+        text.push_str(&format!(": {}", msg.trim()));
+    }
+    // Ein voller Datenträger zeigt sich beim LCU auch als 0x80070490 – freien Platz nennen.
+    if (code == E_DISK_FULL || code == E_NOT_FOUND)
+        && let Some(free) = dir.and_then(system::free_space)
+        && free < UPDATE_SPACE
+    {
+        text.push_str(&format!(
+            ". Auf dem Laufwerk des Arbeitsordners sind nur noch {} frei – ein großes kumulatives \
+             Update hat im Test beim Einspielen bis zu 26 GB belegt.",
+            human(free)
+        ));
+    }
+    bail!(text)
 }
 
 fn hint(code: i32) -> &'static str {
@@ -76,66 +109,69 @@ fn hint(code: i32) -> &'static str {
         E_PENDING => {
             " – im Image stehen noch ausstehende Vorgänge an (Reihenfolge der Schritte prüfen)"
         }
+        E_DISK_FULL => " – Datenträger voll",
         740 => " – Administratorrechte erforderlich",
         _ => "",
     }
 }
 
-/// Liest die Editionen (Indexe) einer install.wim/install.esd.
-pub fn get_wim_info(ctx: &JobCtx, image: &Path, log_dir: &Path) -> Result<Vec<Edition>> {
-    let out = dism(
-        ctx,
-        vec!["/Get-WimInfo".into(), arg("WimFile", image)],
-        log_dir,
-    )?;
-    check(&out, "Editionen lesen")?;
-    let editions = parse_wim_info(&out.lines);
-    if editions.is_empty() {
-        bail!("Keine Editionen in {} gefunden", image.display());
-    }
-    Ok(editions)
+/// Ergebnis eines Aufrufs im Hilfsprozess.
+#[derive(Default)]
+struct ApiOut {
+    hr: i32,
+    msg: String,
+    packages: Vec<Package>,
+    images: Vec<ImageRec>,
 }
 
-pub fn parse_wim_info(lines: &[String]) -> Vec<Edition> {
-    let mut list: Vec<Edition> = Vec::new();
-    for line in lines {
-        let Some((key, value)) = line.split_once(" : ") else {
-            continue;
-        };
-        let (key, value) = (key.trim(), value.trim().to_string());
-        match key {
-            "Index" => {
-                if let Ok(index) = value.parse() {
-                    list.push(Edition {
-                        index,
-                        name: String::new(),
-                        description: String::new(),
-                        size: String::new(),
-                    });
-                }
-            }
-            "Name" => {
-                if let Some(e) = list.last_mut() {
-                    e.name = value;
-                }
-            }
-            "Description" => {
-                if let Some(e) = list.last_mut() {
-                    e.description = value;
-                }
-            }
-            "Size" => {
-                if let Some(e) = list.last_mut() {
-                    e.size = value;
-                }
-            }
-            _ => {}
+impl ApiOut {
+    fn check(&self, what: &str, dir: Option<&Path>) -> Result<()> {
+        if self.hr >= 0 || self.hr == REBOOT_REQUIRED_HR {
+            Ok(())
+        } else {
+            fail(what, self.hr, &self.msg, dir)
         }
     }
-    list
 }
 
-/// Version und Architektur eines Images (aus `/Get-WimInfo /Index:n`).
+/// Führt einen DISM-API-Befehl im Hilfsprozess aus (Protokoll in `log_dir\\dism.log`,
+/// DISM-Arbeitsdateien in `log_dir\\scratch`). Aushängen und Aufräumen sind nicht abbrechbar,
+/// damit sie auch nach einem Abbruch zu Ende laufen.
+fn api(ctx: &JobCtx, log_dir: &Path, cmd: &str, args: Vec<OsString>) -> Result<ApiOut> {
+    let cancellable = !matches!(cmd, "unmount" | "cleanup-mountpoints");
+    let scratch = log_dir.join("scratch");
+    std::fs::create_dir_all(&scratch)?;
+    let shown: Vec<String> = args
+        .iter()
+        .map(|a| format!("\"{}\"", a.to_string_lossy()))
+        .collect();
+    ctx.log(format!("> DISM API {cmd} {}", shown.join(" ")));
+    let mut all: Vec<OsString> = vec![
+        dismapi::HELPER_CMD.into(),
+        log_dir.join("dism.log").into(),
+        scratch.into(),
+        cmd.into(),
+    ];
+    all.extend(args);
+    let mut out = ApiOut::default();
+    let mut result = None;
+    let code = system::run_helper(ctx, &all, cancellable, &mut |line| match Msg::parse(line) {
+        Some(Msg::Progress(p)) => ctx.progress(Some(p)),
+        Some(Msg::Log(t)) => ctx.log(format!("  {t}")),
+        Some(Msg::Package(p)) => out.packages.push(p),
+        Some(Msg::Image(i)) => out.images.push(i),
+        Some(Msg::Result { hr, msg }) => result = Some((hr, msg)),
+        None => ctx.log(format!("  {line}")),
+    })?;
+    let Some((hr, msg)) = result else {
+        bail!("DISM-Hilfsprozess ohne Ergebnis beendet (Exit-Code {code})");
+    };
+    out.hr = hr;
+    out.msg = msg;
+    Ok(out)
+}
+
+/// Version und Architektur eines Images.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageInfo {
     /// z. B. `x64` oder `arm64` (klein geschrieben)
@@ -152,40 +188,30 @@ impl ImageInfo {
     }
 }
 
-pub fn get_image_info(ctx: &JobCtx, image: &Path, index: u32, log_dir: &Path) -> Result<ImageInfo> {
-    let out = dism(
-        ctx,
-        vec![
-            "/Get-WimInfo".into(),
-            arg("WimFile", image),
-            format!("/Index:{index}"),
-        ],
-        log_dir,
-    )?;
-    check(&out, "Image-Version lesen")?;
-    parse_image_info(&out.lines).ok_or_else(|| anyhow::anyhow!("Version/Architektur nicht erkannt"))
+/// Liest die Editionen einer install.wim/install.esd und Version/Architektur der ersten Edition.
+pub fn read_image(ctx: &JobCtx, image: &Path, log_dir: &Path) -> Result<(Vec<Edition>, ImageInfo)> {
+    let out = api(ctx, log_dir, "image-info", vec![image.into()])?;
+    out.check("Editionen lesen", None)?;
+    let Some(first) = out.images.first() else {
+        bail!("Keine Editionen in {} gefunden", image.display());
+    };
+    Ok((out.images.iter().map(edition).collect(), image_info(first)))
 }
 
-pub fn parse_image_info(lines: &[String]) -> Option<ImageInfo> {
-    let (mut arch, mut build, mut revision) = (None, None, None);
-    for line in lines {
-        let Some((key, value)) = line.split_once(" : ") else {
-            continue;
-        };
-        let value = value.trim();
-        match key.trim() {
-            "Architecture" => arch = Some(value.to_lowercase()),
-            // "10.0.26300"
-            "Version" => build = value.rsplit('.').next().and_then(|b| b.parse().ok()),
-            "ServicePack Build" => revision = value.parse().ok(),
-            _ => {}
-        }
+fn edition(r: &ImageRec) -> Edition {
+    Edition {
+        index: r.index,
+        name: r.name.clone(),
+        size: human(r.size),
     }
-    Some(ImageInfo {
-        arch: arch?,
-        build: build?,
-        revision: revision.unwrap_or(0),
-    })
+}
+
+fn image_info(r: &ImageRec) -> ImageInfo {
+    ImageInfo {
+        arch: r.arch.to_lowercase(),
+        build: r.build,
+        revision: r.revision,
+    }
 }
 
 /// Exportiert einen Index in eine (neue oder bestehende) WIM. Funktioniert auch für ESD → WIM.
@@ -206,104 +232,51 @@ pub fn export(ctx: &JobCtx, src: &Path, index: u32, dst: &Path, log_dir: &Path) 
 }
 
 pub fn mount(ctx: &JobCtx, wim: &Path, index: u32, dir: &Path, log_dir: &Path) -> Result<()> {
-    let out = dism(
-        ctx,
-        vec![
-            "/Mount-Image".into(),
-            arg("ImageFile", wim),
-            format!("/Index:{index}"),
-            arg("MountDir", dir),
-        ],
-        log_dir,
-    )?;
-    check(&out, &format!("Einbinden von Index {index}"))
+    let args = vec![wim.into(), index.to_string().into(), dir.into()];
+    let out = api(ctx, log_dir, "mount", args)?;
+    out.check(&format!("Einbinden von Index {index}"), Some(log_dir))
 }
 
 pub fn unmount(ctx: &JobCtx, dir: &Path, commit: bool, log_dir: &Path) -> Result<()> {
-    let mode = if commit { "/Commit" } else { "/Discard" };
-    let out = dism(
-        ctx,
-        vec!["/Unmount-Image".into(), arg("MountDir", dir), mode.into()],
-        log_dir,
-    )?;
-    check(&out, "Aushängen des Images")
+    let mode = if commit { "commit" } else { "discard" };
+    let out = api(ctx, log_dir, "unmount", vec![dir.into(), mode.into()])?;
+    out.check("Aushängen des Images", Some(log_dir))
+}
+
+/// Räumt verwaiste Einbindungen auf (wie `dism /Cleanup-Mountpoints`).
+pub fn cleanup_mountpoints(ctx: &JobCtx, log_dir: &Path) -> Result<()> {
+    let out = api(ctx, log_dir, "cleanup-mountpoints", Vec::new())?;
+    out.check("Einbindungen aufräumen", None)
 }
 
 pub fn enable_netfx3(ctx: &JobCtx, dir: &Path, sxs: &Path, log_dir: &Path) -> Result<()> {
-    let out = dism(
-        ctx,
-        vec![
-            arg("Image", dir),
-            "/Enable-Feature".into(),
-            "/FeatureName:NetFx3".into(),
-            "/All".into(),
-            "/LimitAccess".into(),
-            arg("Source", sxs),
-        ],
-        log_dir,
-    )?;
-    check(&out, ".NET Framework 3.5 aktivieren")
+    let out = api(ctx, log_dir, "netfx3", vec![dir.into(), sxs.into()])?;
+    out.check(".NET Framework 3.5 aktivieren", Some(log_dir))
 }
 
 pub fn add_package(ctx: &JobCtx, dir: &Path, pkg: &Path, log_dir: &Path) -> Result<PackageResult> {
-    let out = dism(
-        ctx,
-        vec![
-            arg("Image", dir),
-            "/Add-Package".into(),
-            arg("PackagePath", pkg),
-        ],
-        log_dir,
-    )?;
-    if out.code == E_NOT_APPLICABLE {
+    let out = api(ctx, log_dir, "add", vec![dir.into(), pkg.into()])?;
+    if out.hr == E_NOT_APPLICABLE {
         return Ok(PackageResult::NotApplicable);
     }
     let name = pkg
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
-    check(&out, &format!("Update {name}"))?;
+    out.check(&format!("Update {name}"), Some(log_dir))?;
     Ok(PackageResult::Installed)
 }
 
-/// Liest die Paketliste des eingebundenen Images (sortiert). Die lange Ausgabe kommt nicht ins Protokoll.
+/// Liest die Paketliste des eingebundenen Images (sortiert). Die API listet auch die
+/// Features-on-Demand-Pakete, die `dism /Get-Packages` ausblendet. Die Liste kommt nicht ins Protokoll.
 pub fn get_packages(ctx: &JobCtx, dir: &Path, log_dir: &Path) -> Result<Vec<Package>> {
-    let out = dism_run(
-        ctx,
-        vec![arg("Image", dir), "/Get-Packages".into()],
-        log_dir,
-        false,
-    )?;
-    check(&out, "Paketliste lesen")?;
-    let list = parse_packages(&out.lines);
-    if list.is_empty() {
+    let mut out = api(ctx, log_dir, "packages", vec![dir.into()])?;
+    out.check("Paketliste lesen", None)?;
+    if out.packages.is_empty() {
         bail!("Paketliste des Images ist leer oder nicht lesbar");
     }
-    Ok(list)
-}
-
-pub fn parse_packages(lines: &[String]) -> Vec<Package> {
-    let mut list: Vec<Package> = Vec::new();
-    for line in lines {
-        let Some((key, value)) = line.split_once(" : ") else {
-            continue;
-        };
-        let value = value.trim().to_string();
-        match key.trim() {
-            "Package Identity" => list.push(Package {
-                identity: value,
-                state: String::new(),
-            }),
-            "State" => {
-                if let Some(p) = list.last_mut() {
-                    p.state = value;
-                }
-            }
-            _ => {}
-        }
-    }
-    list.sort();
-    list
+    out.packages.sort();
+    Ok(std::mem::take(&mut out.packages))
 }
 
 /// Unterschied zweier Paketlisten als lesbare Zeilen; leer = keine Änderung.
@@ -338,20 +311,11 @@ pub fn is_dotnet_update(path: &Path) -> bool {
 /// Komponentenbereinigung. `Ok(false)`: DISM meldet ausstehende Vorgänge (0x800f0806) –
 /// wie in Microsofts Beispielskript nur eine Warnung, das Image bleibt gültig.
 pub fn cleanup(ctx: &JobCtx, dir: &Path, log_dir: &Path) -> Result<bool> {
-    let out = dism(
-        ctx,
-        vec![
-            arg("Image", dir),
-            "/Cleanup-Image".into(),
-            "/StartComponentCleanup".into(),
-            "/ResetBase".into(),
-        ],
-        log_dir,
-    )?;
-    if out.code == E_PENDING {
+    let out = api(ctx, log_dir, "clean", vec![dir.into()])?;
+    if out.hr == E_PENDING {
         return Ok(false);
     }
-    check(&out, "Komponentenbereinigung")?;
+    out.check("Komponentenbereinigung", Some(log_dir))?;
     Ok(true)
 }
 
@@ -371,33 +335,22 @@ mod tests {
     }
 
     #[test]
-    fn parses_image_info() {
-        let text = "Details for image : D:\\sources\\install.wim\n\nIndex : 5\nName : Windows 11 Pro\n\
-                    Architecture : x64\nHal : <undefined>\nVersion : 10.0.26300\nServicePack Build : 9457\n\
-                    ServicePack Level : 0\nEdition : Professional\n";
-        let lines: Vec<String> = text.lines().map(String::from).collect();
-        let i = parse_image_info(&lines).unwrap();
-        assert_eq!(
-            i,
-            ImageInfo {
-                arch: "x64".into(),
-                build: 26300,
-                revision: 9457
-            }
-        );
-        assert!(parse_image_info(&["Index : 1".to_string()]).is_none());
-    }
-
-    #[test]
     fn parses_and_diffs_packages() {
-        let text = "Packages listing:\n\n\
-                    Package Identity : Package_for_RollupFix~31bf3856ad364e35~amd64~~26100.9974.1.23\n\
-                    State : Installed\nRelease Type : Security Update\nInstall Time : 09.11.2026 12:45\n\n\
-                    Package Identity : Microsoft-Windows-NetFx3-OnDemand-Package~31bf3856ad364e35~amd64~~10.0.26100.1\n\
-                    State : Install Pending\nRelease Type : OnDemand Pack\nInstall Time : \n\n\
-                    The operation completed successfully.";
-        let lines: Vec<String> = text.lines().map(String::from).collect();
-        let after = parse_packages(&lines);
+        let pkg = |identity: &str, state: &str| Package {
+            identity: identity.into(),
+            state: state.into(),
+        };
+        let mut after = vec![
+            pkg(
+                "Package_for_RollupFix~31bf3856ad364e35~amd64~~26100.9974.1.23",
+                "Installed",
+            ),
+            pkg(
+                "Microsoft-Windows-NetFx3-OnDemand-Package~31bf3856ad364e35~amd64~~10.0.26100.1",
+                "Install Pending",
+            ),
+        ];
+        after.sort();
         assert_eq!(after.len(), 2);
         assert_eq!(
             after[0].identity,
@@ -429,17 +382,35 @@ mod tests {
     }
 
     #[test]
-    fn parses_wim_info() {
-        let text = "Deployment Image Servicing and Management tool\nVersion: 10.0.26100.1\n\n\
-                    Details for image : D:\\sources\\install.wim\n\n\
-                    Index : 1\nName : Windows 11 Home\nDescription : Windows 11 Home\nSize : 18,845,321,234 bytes\n\n\
-                    Index : 6\nName : Windows 11 Pro\nDescription : Windows 11 Pro\nSize : 19,001 bytes\n\n\
-                    The operation completed successfully.";
-        let lines: Vec<String> = text.lines().map(String::from).collect();
-        let e = parse_wim_info(&lines);
-        assert_eq!(e.len(), 2);
-        assert_eq!(e[1].index, 6);
-        assert_eq!(e[1].name, "Windows 11 Pro");
-        assert_eq!(e[0].size, "18,845,321,234 bytes");
+    fn maps_image_records() {
+        let r = ImageRec {
+            index: 6,
+            name: "Windows 11 Pro".into(),
+            size: 19_001_234_567,
+            arch: "x64".into(),
+            build: 26300,
+            revision: 9457,
+        };
+        let e = edition(&r);
+        assert_eq!((e.index, e.name.as_str()), (6, "Windows 11 Pro"));
+        assert_eq!(e.size, human(19_001_234_567));
+        assert_eq!(image_info(&r).display(), "26300.9457 (x64)");
+    }
+
+    #[test]
+    fn cancel_and_reboot_codes() {
+        let out = |hr| ApiOut {
+            hr,
+            ..ApiOut::default()
+        };
+        assert!(out(1).check("x", None).is_ok());
+        assert!(out(REBOOT_REQUIRED_HR).check("x", None).is_ok());
+        let e = out(E_ABORTED).check("x", None).unwrap_err().to_string();
+        assert_eq!(e, "Vom Benutzer abgebrochen");
+        let e = out(E_NEED_SSU)
+            .check("Update a.msu", None)
+            .unwrap_err()
+            .to_string();
+        assert!(e.starts_with("Update a.msu fehlgeschlagen (DISM-Code 0x800F0823) – zuerst"));
     }
 }

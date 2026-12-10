@@ -36,7 +36,8 @@ Diese Punkte nicht ohne ausdrücklichen Auftrag ändern:
 | `src/main.rs` | Start der GUI (optional `--no-update-check`) bzw. CLI (`build-iso`, `run`, `search`) |
 | `src/gui.rs` | Oberfläche: Schriften, Palette Hell/Dunkel, Abschnitte, Ausblendverlauf beim Scrollen |
 | `src/job.rs` | Abläufe Einlesen/Suchen/Herunterladen/Aktualisieren im Hintergrund-Thread, Events per mpsc |
-| `src/dism.rs` | dism.exe-Aufrufe (`/English`, Argumente als `/Key:"Pfad"`) |
+| `src/dism.rs` | DISM-Schritte: API-Aufrufe über den Hilfsprozess, Export per dism.exe (`/English`, `/Key:"Pfad"`) |
+| `src/dismapi.rs` | DISM API (dismapi.dll) im Hilfsprozess `dism-api`: FFI, DLL-Auswahl (ADK, sonst System32), Zeilenprotokoll |
 | `src/system.rs` | Prozess-Runner, PowerShell, Quoting, ISO einbinden, Kopieren |
 | `src/catalog.rs` | Suche im Microsoft Update Catalog (wertet die HTML-Seiten aus, keine offizielle API) |
 | `src/download.rs` | Download per aria2 (Fallback curl), Prüfsummen, erlaubte Hosts |
@@ -81,7 +82,11 @@ anderen Systemen sind nur Kompilieren, Tests und der CLI-Befehl `build-iso` sinn
   - SHA-1 aus dem Katalog ist Pflicht;
   - aria2 wird als ZIP und als aria2c.exe per SHA-256 geprüft, vor jedem Start erneut.
 - **Abbrechen:**
-  - DISM und das Einbinden der ISO laufen mit `run`/`exec` und werden nie hart beendet, weil sonst Mounts hängen bleiben.
+  - DISM und das Einbinden der ISO laufen mit `run`/`exec` bzw. `run_helper` und werden nie hart beendet, weil sonst
+    Mounts hängen bleiben. Der DISM-Hilfsprozess bekommt bei Abbruch eine Zeile auf stdin und setzt das
+    Abbruch-Ereignis der API. Einbinden bricht ab; `DismAddPackage` nur in manchen Phasen (getestet: .NET-Update
+    nach 14 s abgebrochen, LCU lief 22 min zu Ende). Verwerfen/Speichern/Aufräumen laufen mit `cancellable = false`,
+    weil das Abbruch-Flag gesetzt bleibt und sie sonst sofort mit abbrechen würden.
   - Downloads, Katalogabruf und Prüfsummen laufen mit `run_killable`/`powershell_killable` und sind abbrechbar.
 - Prozesse starten mit `CREATE_NO_WINDOW`; die exe fordert per Manifest Administratorrechte an.
 - **Programmsuche:** Windows durchsucht bei `Command::new("name.exe")` zuerst den Ordner der laufenden exe. Deshalb
@@ -122,6 +127,13 @@ anderen Systemen sind nur Kompilieren, Tests und der CLI-Befehl `build-iso` sinn
 - Hängen gebliebene Mounts: `dism /Cleanup-Mountpoints`. Ruhezustand des Rechners während `/Unmount-Image /Commit`
   kann DISM stundenlang blockieren.
 - .NET 3.5 offline aktiviert steht danach auf „Enable Pending“; abgeschlossen wird es im Setup.
+- DISM API: Die Strukturen in `dismapi.h` sind `#pragma pack(1)` – `DismImageInfo` hat 140 Bytes, `DismPackage` 32.
+  Natürliches Layout liefert Müll; deshalb liest `dismapi.rs` über feste Offsets. Es gibt keine Bindings im
+  `windows`-Crate. `DismInitialize` einmal pro Prozess (deshalb ein Hilfsprozess je Schritt).
+- Für Export-Image gibt es keine API-Funktion; StartComponentCleanup/ResetBase nur über das undokumentierte
+  `_DismCleanImage` (Typ 4, Flag 1).
+- Ein voller Datenträger zeigt sich beim Einspielen eines LCU als `0x80070070` oder `0x80070490` („Element nicht
+  gefunden“); die Ursache steht dann in `dism.log` („ERROR_DISK_FULL“).
 
 ## ISO-Writer testen (ohne Windows)
 

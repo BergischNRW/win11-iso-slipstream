@@ -113,6 +113,124 @@ fn exec_killable(ctx: &JobCtx, program: &str, raw: &[String]) -> Result<Output> 
     Ok(Output { code, lines })
 }
 
+/// Startet dieses Programm erneut als Hilfsprozess (z. B. `dism-api …`) und reicht jede Zeile
+/// seiner Ausgabe an `on_line` weiter. Bei „Abbrechen“ bekommt der Hilfsprozess eine Zeile auf stdin
+/// (er entscheidet selbst, wann er aufhört) – beendet wird er nie. Aufräumschritte (Verwerfen,
+/// Speichern) laufen mit `cancellable = false`: Das Abbruch-Flag bleibt nach einem Abbruch gesetzt
+/// und würde sie sonst sofort mit abbrechen. Liefert den Exit-Code.
+pub fn run_helper(
+    ctx: &JobCtx,
+    args: &[std::ffi::OsString],
+    cancellable: bool,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<i32> {
+    let exe = std::env::current_exe().context("Pfad des eigenen Programms nicht ermittelbar")?;
+    let mut cmd = Command::new(&exe);
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn().with_context(|| {
+        format!(
+            "Hilfsprozess {} konnte nicht gestartet werden",
+            exe.display()
+        )
+    })?;
+    let mut stdin = child.stdin.take();
+    let mut stdout = child.stdout.take().expect("stdout");
+    let mut stderr = child.stderr.take().expect("stderr");
+    let err_thread = std::thread::spawn(move || {
+        let mut s = Vec::new();
+        let _ = stderr.read_to_end(&mut s);
+        s
+    });
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = stdout.read(&mut buf) {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut pending = Vec::new();
+    let mut emit = |pending: &mut Vec<u8>| {
+        if !pending.is_empty() {
+            on_line(String::from_utf8_lossy(pending).trim_end());
+            pending.clear();
+        }
+    };
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(250)) {
+            Ok(chunk) => {
+                for &b in &chunk {
+                    if b == b'\r' || b == b'\n' {
+                        emit(&mut pending);
+                    } else {
+                        pending.push(b);
+                    }
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        if cancellable
+            && ctx.is_cancelled()
+            && let Some(mut s) = stdin.take()
+        {
+            ctx.log(
+                "Abbruch angefordert – DISM hört auf, sobald der laufende Schritt es zulässt \
+                 (ein Update kann je nach Phase noch bis zum Ende laufen)",
+            );
+            let _ = s.write_all(b"abbrechen\n");
+        }
+    }
+    emit(&mut pending);
+    drop(stdin);
+    finish(ctx, &mut child, err_thread)
+}
+
+/// Freier Platz auf dem Laufwerk, auf dem `dir` liegt (nur Windows; sonst `None`).
+#[cfg(windows)]
+pub fn free_space(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            dir: *const u16,
+            avail: *mut u64,
+            total: *mut u64,
+            free: *mut u64,
+        ) -> i32;
+    }
+    // Der Ordner selbst muss nicht existieren – der nächste vorhandene Elternordner zählt.
+    let existing = dir.ancestors().find(|a| a.is_dir())?;
+    let wide: Vec<u16> = existing.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut avail = 0u64;
+    // SAFETY: nullterminierter Pfad; nicht benötigte Ausgaben dürfen null sein
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut avail,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(avail)
+}
+
+#[cfg(not(windows))]
+pub fn free_space(_dir: &Path) -> Option<u64> {
+    None
+}
+
 /// Startet ein Programm ohne Konsolenfenster mit umgeleiteter Ausgabe; stderr wird in einem
 /// eigenen Thread gesammelt (sonst kann ein volles stderr-Rohr den Prozess blockieren).
 fn spawn_piped(program: &str, raw: &[String]) -> Result<(Child, JoinHandle<Vec<u8>>)> {
