@@ -37,7 +37,6 @@ pub const UPDATE_SPACE: u64 = 30 * 1024 * 1024 * 1024;
 pub struct Edition {
     pub index: u32,
     pub name: String,
-    pub size: String,
 }
 
 /// Ein Paket im eingebundenen Image (Zustand in der Schreibweise von dism.exe).
@@ -202,7 +201,6 @@ fn edition(r: &ImageRec) -> Edition {
     Edition {
         index: r.index,
         name: r.name.clone(),
-        size: human(r.size),
     }
 }
 
@@ -386,14 +384,12 @@ mod tests {
         let r = ImageRec {
             index: 6,
             name: "Windows 11 Pro".into(),
-            size: 19_001_234_567,
             arch: "x64".into(),
             build: 26300,
             revision: 9457,
         };
         let e = edition(&r);
         assert_eq!((e.index, e.name.as_str()), (6, "Windows 11 Pro"));
-        assert_eq!(e.size, human(19_001_234_567));
         assert_eq!(image_info(&r).display(), "26300.9457 (x64)");
     }
 

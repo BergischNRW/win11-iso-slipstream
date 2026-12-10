@@ -11,6 +11,10 @@ anyhow = "1.0.105"
 eframe = "0.38.0"
 rfd = "0.18.0"
 
+# Fenster-Handle für die dunkle Titelleiste (steckt ohnehin über eframe im Build)
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6.2"
+
 [build-dependencies]
 embed-manifest = "1.5.1"
 embed-resource = "3.0.12"

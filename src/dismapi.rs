@@ -8,7 +8,7 @@
 //! P <Anteil 0..1>                     Fortschritt
 //! L <Text>                            Protokollzeile
 //! K <Paket>\t<Zustand>                Paket (Paketliste)
-//! E <Index>\t<Name>\t<Bytes>\t<Architektur>\t<Build>\t<Revision>   Edition
+//! E <Index>\t<Name>\t<Architektur>\t<Build>\t<Revision>   Edition
 //! R <HRESULT hex>\t<Fehlertext>       Ergebnis, immer die letzte Zeile
 //! ```
 //!
@@ -30,7 +30,6 @@ pub const E_FAIL: i32 = 0x8000_4005_u32 as i32;
 pub struct ImageRec {
     pub index: u32,
     pub name: String,
-    pub size: u64,
     /// `x64`, `arm64`, `x86` (wie dism.exe)
     pub arch: String,
     pub build: u32,
@@ -59,10 +58,9 @@ impl Msg {
             Msg::Log(t) => format!("L {}", clean(t)),
             Msg::Package(p) => format!("K {}\t{}", clean(&p.identity), clean(&p.state)),
             Msg::Image(i) => format!(
-                "E {}\t{}\t{}\t{}\t{}\t{}",
+                "E {}\t{}\t{}\t{}\t{}",
                 i.index,
                 clean(&i.name),
-                i.size,
                 clean(&i.arch),
                 i.build,
                 i.revision
@@ -85,13 +83,12 @@ impl Msg {
             }
             "E" => {
                 let f: Vec<&str> = rest.split('\t').collect();
-                let [index, name, size, arch, build, revision] = f.as_slice() else {
+                let [index, name, arch, build, revision] = f.as_slice() else {
                     return None;
                 };
                 Some(Msg::Image(ImageRec {
                     index: index.parse().ok()?,
                     name: name.to_string(),
-                    size: size.parse().ok()?,
                     arch: arch.to_string(),
                     build: build.parse().ok()?,
                     revision: revision.parse().ok()?,
@@ -503,7 +500,6 @@ mod win {
                         ImageRec {
                             index: field(e, 4),
                             name: read_wide(field(e, 8)),
-                            size: field(e, 24),
                             arch: arch_name(field(e, 32)),
                             build: field(e, 92),
                             revision: field(e, 96),
@@ -697,7 +693,6 @@ mod tests {
             Msg::Image(ImageRec {
                 index: 6,
                 name: "Windows 11 Pro".into(),
-                size: 19_001_234_567,
                 arch: "x64".into(),
                 build: 26300,
                 revision: 9457,

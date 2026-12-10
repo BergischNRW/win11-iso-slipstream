@@ -37,15 +37,22 @@ Windows SmartScreen beim ersten Start warnen. Prüfsumme kontrollieren:
 
 ## Bedienung
 
-1. **Quell-ISO** wählen (oder ins Fenster ziehen). Arbeitsordner und Ziel-ISO werden vorbelegt.
-2. **ISO einlesen**: Die ISO wird eingebunden, ihr Inhalt in `<Arbeitsordner>\iso` kopiert und die Editionen angezeigt.
+1. **Quell-ISO** wählen („Durchsuchen“ oder ins Fenster ziehen). Arbeitsordner und Ziel-ISO werden vorbelegt und
+   lassen sich unter „Arbeitsordner und Ziel“ ändern.
+2. **ISO einlesen**: Die ISO wird ohne Laufwerksbuchstaben eingebunden (kein Explorer-Fenster), ihr Inhalt in `<Arbeitsordner>\iso` kopiert und die Editionen angezeigt.
    Lässt sich die ISO am Ort nicht einbinden (z. B. auf Ordnerfreigaben von VMs oder als komprimierte Datei), wird
    sie zuerst in den Arbeitsordner kopiert und die Kopie danach wieder gelöscht.
 3. **Editionen** anhaken, die erhalten bleiben sollen.
-4. **Updates** suchen lassen („Updates im Microsoft Update Catalog suchen“, Auswahl anhaken, „Ausgewählte
-   herunterladen und hinzufügen“) und/oder eigene Dateien hinzufügen (Schaltfläche oder Drag & Drop), mit ▲/▼ sortieren:
-   Servicing Stack Update (SSU) vor dem kumulativen Update; bei Checkpoint-Updates zuerst das Checkpoint-Update.
+4. **Updates** suchen lassen („Im Katalog suchen“, Auswahl anhaken, „Ausgewählte herunterladen“) und/oder eigene
+   Dateien hinzufügen („Hinzufügen“ oder Drag & Drop), mit den Pfeilen sortieren (erscheinen beim Überfahren einer Zeile): Servicing Stack Update (SSU) vor
+   dem kumulativen Update; bei Checkpoint-Updates zuerst das Checkpoint-Update. Aus dem Katalog geladene Dateien
+   sind als Checkpoint, Kumulativ oder .NET markiert. Checkpoint- und kumulatives Update eines Downloads bilden eine
+   Gruppe (gemeinsame Linie, ein ✕) und werden nur zusammen verschoben oder entfernt.
 5. **Optionen** prüfen und **ISO aktualisieren** starten.
+
+Der Hauptknopf unten rechts zeigt jeweils den nächsten Schritt („ISO einlesen“, dann „ISO aktualisieren“, während
+eines Vorgangs „Abbrechen“). Links daneben stehen der laufende Schritt mit Fortschritt bzw. das Ergebnis. Das
+Protokoll klappt über „Protokoll“ auf und öffnet sich bei einem Fehler von selbst.
 
 Der Arbeitsordner darf leer oder neu sein. Bereits vorhandene Ordner leert das Tool nur, wenn sie die Markierungsdatei
 `.win11-iso-slipstream` enthalten, also von einem früheren Lauf stammen. Nach einem Lauf muss die ISO erneut eingelesen werden.
@@ -60,10 +67,12 @@ Cloud-Dienste). Über einen Laufwerksbuchstaben verbundene Netzlaufwerke erkennt
 Protokolle: `protokoll.log` (Programm) und `dism.log` (DISM) im Arbeitsordner. DISM legt seine Arbeitsdateien in
 `<Arbeitsordner>\scratch` ab.
 
-Ist ein Knopf ausgegraut, steht beim Überfahren und daneben, was noch fehlt.
+Ist der Hauptknopf ausgegraut, steht links in der Statusleiste und beim Überfahren, was noch fehlt.
 
-Die Oberfläche folgt automatisch der Windows-Einstellung für helle bzw. dunkle Apps. Als Schrift dient Segoe UI
-(Protokoll: Cascadia Mono bzw. Consolas) aus dem Windows-Schriftordner; sie ist nicht im Programm enthalten.
+Die Oberfläche ist an die Windows-11-Einstellungen angelehnt und folgt automatisch der Windows-Einstellung für helle
+bzw. dunkle Apps (auch die Titelleiste). Knöpfe und Schalter nutzen die Akzentfarbe des Systems. Schriften und Symbole
+kommen aus dem Windows-Schriftordner und sind nicht im Programm enthalten: Segoe UI Variable (sonst Segoe UI),
+Segoe Fluent Icons (Windows 10: Segoe MDL2 Assets), im Protokoll Cascadia Mono bzw. Consolas.
 
 **Programm-Update**
 - Beim Start prüft das Programm im Hintergrund, ob es auf GitHub ein neueres Release gibt. Vorabversionen
@@ -114,7 +123,7 @@ dafür keine Funktion hat. Die Tabelle nennt die entsprechenden dism.exe-Befehle
 
 | Schritt | Befehl (API-Funktion) |
 |---|---|
-| ISO einbinden | `Mount-DiskImage` (PowerShell), Inhalt kopieren, `Dismount-DiskImage` |
+| ISO einbinden | `Mount-DiskImage -NoDriveLetter` (PowerShell), Inhalt über den Volume-Pfad kopieren, `Dismount-DiskImage` |
 | Editionen lesen | `dism /Get-WimInfo /WimFile:…` (`DismGetImageInfo`) |
 | Editionen behalten / ESD → WIM | `dism /Export-Image /SourceImageFile:install.(esd\|wim) /SourceIndex:n /DestinationImageFile:install_neu.wim /Compress:max /CheckIntegrity` |
 | Je Edition einbinden | `dism /Mount-Image /ImageFile:install.wim /Index:n /MountDir:…` (`DismMountImage`) |

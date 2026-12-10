@@ -197,6 +197,71 @@ pub fn run_helper(
     finish(ctx, &mut child, err_thread)
 }
 
+/// Akzentfarben des Systems (`AccentPalette`, 8 × RGBA: Light3, Light2, Light1, Akzent, Dark1,
+/// Dark2, Dark3, Reserve) – so färbt auch Windows 11 seine Bedienelemente. `None` ohne Windows
+/// oder wenn der Wert fehlt.
+#[cfg(windows)]
+pub fn accent_palette() -> Option<[[u8; 4]; 8]> {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            key: isize,
+            subkey: *const u16,
+            value: *const u16,
+            flags: u32,
+            kind: *mut u32,
+            data: *mut u8,
+            size: *mut u32,
+        ) -> i32;
+    }
+    const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as i32 as isize;
+    const RRF_RT_REG_BINARY: u32 = 0x8;
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent");
+    let value = wide("AccentPalette");
+    let mut buf = [0u8; 32];
+    let mut size = buf.len() as u32;
+    // SAFETY: nullterminierte Namen, Puffergröße in `size`
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_BINARY,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr(),
+            &mut size,
+        )
+    };
+    if rc != 0 || size != 32 {
+        return None;
+    }
+    let (chunks, _) = buf.as_chunks::<4>();
+    let mut out = [[0u8; 4]; 8];
+    out.copy_from_slice(chunks);
+    Some(out)
+}
+
+#[cfg(not(windows))]
+pub fn accent_palette() -> Option<[[u8; 4]; 8]> {
+    None
+}
+
+/// Titelleiste hell oder dunkel (Windows 10 20H1+ / 11, `DWMWA_USE_IMMERSIVE_DARK_MODE`).
+/// Rückgabe: Aufruf erfolgreich.
+#[cfg(windows)]
+pub fn set_dark_title_bar(hwnd: isize, dark: bool) -> bool {
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(hwnd: isize, attr: u32, value: *const i32, size: u32) -> i32;
+    }
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    let value = i32::from(dark);
+    // SAFETY: gültiges Fenster-Handle von winit, Wert ist ein BOOL (4 Bytes)
+    let hr = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &value, 4) };
+    hr >= 0
+}
+
 /// Freier Platz auf dem Laufwerk, auf dem `dir` liegt (nur Windows; sonst `None`).
 #[cfg(windows)]
 pub fn free_space(dir: &Path) -> Option<u64> {
@@ -411,38 +476,45 @@ pub fn ps_literal(s: &str) -> String {
     out
 }
 
-/// Bindet eine ISO ein und liefert das Wurzelverzeichnis (z. B. `E:\`).
+/// Bindet eine ISO **ohne Laufwerksbuchstaben** ein (kein Explorer-/Automatik-Popup) und liefert
+/// den Volume-Pfad (`\\?\Volume{…}\`). War die ISO schon eingebunden, wird ihr Volume genutzt.
 /// Der Rückgabewert `true` heißt: Das Tool hat sie eingebunden und muss sie wieder lösen.
 pub fn mount_iso(ctx: &JobCtx, iso: &Path) -> Result<(PathBuf, bool)> {
     let script = format!(
         "$p = {p}\n\
          $img = Get-DiskImage -ImagePath $p\n\
-         if ($img.Attached) {{ Write-Output 'BEREITS=1' }} else {{ Mount-DiskImage -ImagePath $p | Out-Null }}\n\
-         $l = $null\n\
-         for ($n = 0; $n -lt 40 -and -not $l; $n++) {{\n\
-           $l = (Get-DiskImage -ImagePath $p | Get-Volume).DriveLetter\n\
-           if (-not $l) {{ Start-Sleep -Milliseconds 250 }}\n\
+         if ($img.Attached) {{ Write-Output 'BEREITS=1' }} else {{ Mount-DiskImage -ImagePath $p -NoDriveLetter | Out-Null }}\n\
+         $v = $null\n\
+         for ($n = 0; $n -lt 40 -and -not $v; $n++) {{\n\
+           $v = Get-DiskImage -ImagePath $p | Get-Volume | Select-Object -First 1 -ExpandProperty Path\n\
+           if (-not $v) {{ Start-Sleep -Milliseconds 250 }}\n\
          }}\n\
-         if (-not $l) {{ throw 'Kein Laufwerksbuchstabe fuer die ISO gefunden' }}\n\
-         Write-Output \"LAUFWERK=$l\"\n",
+         if (-not $v) {{ throw 'Kein Volume fuer die ISO gefunden' }}\n\
+         Write-Output \"VOLUME=$v\"\n",
         p = ps_quote(iso)
     );
     let out = powershell(ctx, &script)?;
-    let letter = out.lines.iter().find_map(|l| {
-        l.trim()
-            .strip_prefix("LAUFWERK=")
-            .map(|s| s.trim().to_string())
-    });
-    match letter {
-        Some(l) if out.code == 0 && l.len() == 1 => {
+    let volume = out
+        .lines
+        .iter()
+        .find_map(|l| l.trim().strip_prefix("VOLUME=").map(str::to_string));
+    match volume {
+        Some(v) if out.code == 0 && is_volume_path(&v) => {
             let already = out.lines.iter().any(|l| l.trim() == "BEREITS=1");
-            Ok((PathBuf::from(format!("{l}:\\")), !already))
+            Ok((PathBuf::from(v), !already))
         }
         _ => bail!(
             "ISO konnte nicht eingebunden werden (Exit-Code {})",
             out.code
         ),
     }
+}
+
+/// `\\?\Volume{GUID}\` – so meldet `Get-Volume` ein Volume ohne Laufwerksbuchstaben.
+fn is_volume_path(v: &str) -> bool {
+    v.strip_prefix(r"\\?\Volume{")
+        .and_then(|r| r.strip_suffix(r"}\"))
+        .is_some_and(|g| g.len() == 36 && g.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
 }
 
 pub fn dismount_iso(ctx: &JobCtx, iso: &Path) -> Result<()> {
@@ -780,5 +852,17 @@ mod tests {
             Some(1.0)
         );
         assert_eq!(parse_percent("Index : 1"), None);
+    }
+
+    #[test]
+    fn volume_paths() {
+        assert!(is_volume_path(
+            r"\\?\Volume{86468bbd-f2e6-11f1-a441-b04f28af2dc9}\"
+        ));
+        assert!(!is_volume_path(r"E:\"));
+        assert!(!is_volume_path(r"\\?\Volume{86468bbd}\"));
+        assert!(!is_volume_path(
+            r"\\?\Volume{86468bbd-f2e6-11f1-a441-b04f28af2dc9}"
+        ));
     }
 }

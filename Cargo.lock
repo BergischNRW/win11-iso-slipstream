@@ -3936,6 +3936,7 @@ dependencies = [
  "eframe",
  "embed-manifest",
  "embed-resource",
+ "raw-window-handle",
  "rfd",
 ]
 

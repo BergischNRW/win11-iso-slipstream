@@ -22,8 +22,8 @@ Diese Punkte nicht ohne ausdrücklichen Auftrag ändern:
 - **Eigener ISO-Writer** (`src/iso.rs`) statt oscdimg/Windows ADK.
 - **Renderer wgpu** (DirectX 12), nicht glow/OpenGL. glow wäre rund 5 MB kleiner. Auf Rechnern ohne 3D-Treiber (RDP
   ohne GPU, VMs ohne 3D-Beschleunigung, Server) gibt es aber oft nur OpenGL 1.1, und das Fenster würde nicht starten.
-- **Minimale Abhängigkeiten**: anyhow, eframe, rfd (Build: embed-manifest, embed-resource). Neue Crates nur mit
-  gutem Grund.
+- **Minimale Abhängigkeiten**: anyhow, eframe, rfd, unter Windows raw-window-handle (steckt ohnehin über eframe im
+  Build; für die dunkle Titelleiste). Build: embed-manifest, embed-resource. Neue Crates nur mit gutem Grund.
 - Die Oberfläche folgt der **Windows-Einstellung hell/dunkel** (`ThemePreference::System`), ohne eigenen Schalter.
 - **Programm-Update** (`src/update.rs`): Beim Start Abfrage von `releases/latest` (keine Vorabversionen), Angebot im
   Hinweisbalken, Prüfung per `.sha256` aus demselben Release, Selbsttausch über `<exe>.old`, abschaltbar mit
@@ -34,7 +34,7 @@ Diese Punkte nicht ohne ausdrücklichen Auftrag ändern:
 | Datei | Inhalt |
 |---|---|
 | `src/main.rs` | Start der GUI (optional `--no-update-check`) bzw. CLI (`build-iso`, `run`, `search`) |
-| `src/gui.rs` | Oberfläche: Schriften, Palette Hell/Dunkel, Abschnitte, Ausblendverlauf beim Scrollen |
+| `src/gui.rs` | Oberfläche im Stil der Windows-11-Einstellungen: Schriften und Symbole, Palette mit System-Akzentfarbe, Karten, Schalter, Statusleiste mit Hauptknopf, einklappbares Protokoll |
 | `src/job.rs` | Abläufe Einlesen/Suchen/Herunterladen/Aktualisieren im Hintergrund-Thread, Events per mpsc |
 | `src/dism.rs` | DISM-Schritte: API-Aufrufe über den Hilfsprozess, Export per dism.exe (`/English`, `/Key:"Pfad"`) |
 | `src/dismapi.rs` | DISM API (dismapi.dll) im Hilfsprozess `dism-api`: FFI, DLL-Auswahl (ADK, sonst System32), Zeilenprotokoll |
@@ -105,8 +105,14 @@ anderen Systemen sind nur Kompilieren, Tests und der CLI-Befehl `build-iso` sinn
   wird als Fehler gemeldet.
 - `TextEdit::desired_width` wirkt in einer nicht letzten `Grid`-Spalte nicht (Spaltenbreite bleibt klein). Pfadzeilen
   deshalb mit Right-to-Left-Layout und `desired_width(f32::INFINITY)`.
-- Schriften (Segoe UI, Cascadia Mono/Consolas) werden zur Laufzeit aus `%SystemRoot%\Fonts` geladen und nicht
-  eingebettet (Lizenz). Die egui-Schriften bleiben als Rückfall für Symbole (✔ ✖ ▲ ▼ 🔎 ▶) dahinter.
+- Schriften (Segoe UI Variable bzw. Segoe UI, Semibold, Segoe Fluent Icons bzw. Segoe MDL2 Assets, Cascadia
+  Mono/Consolas) werden zur Laufzeit aus `%SystemRoot%\Fonts` geladen und nicht eingebettet (Lizenz). Fehlt die
+  Symbolschrift, zeigen die Knöpfe Text bzw. ▲ ▼ ✖ aus den egui-Schriften.
+- Akzentfarbe aus `HKCU\…\Explorer\Accent\AccentPalette` wie bei Windows 11: hell „Dark1“, dunkel „Light2“.
+- Titelleiste per `DwmSetWindowAttribute(DWMWA_USE_IMMERSIVE_DARK_MODE)`, bei jedem Wechsel hell/dunkel.
+- `ui.with_layout(right_to_left(…))` belegt die ganze Resthöhe; Zeilen mit Bedienelementen rechts deshalb über
+  `row()` mit fester Höhe.
+- `TextFormat::default()` hat graue Schrift (wirkt deaktiviert); in Knopf-Texten `Color32::PLACEHOLDER` setzen.
 - Farben immer aus der Palette in `gui.rs` (Hell/Dunkel), keine festen `Color32`-Werte. Textfarben brauchen mindestens
   4,5 : 1 Kontrast gegen den jeweiligen Hintergrund.
 - `RichText::strong()` ändert nur die Farbe; echtes Halbfett nur über die eigene Schriftfamilie.

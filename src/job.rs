@@ -239,10 +239,8 @@ fn analyze(ctx: &JobCtx, cfg: &AnalyzeConfig) -> Result<String> {
             }
         }
     };
-    ctx.step(format!(
-        "ISO-Inhalt von {} in den Arbeitsordner kopieren",
-        drive.display()
-    ));
+    ctx.step("ISO-Inhalt in den Arbeitsordner kopieren");
+    ctx.log(format!("Quelle: {}", drive.display()));
     let copied = system::copy_tree(ctx, &drive, &work.iso);
     if mounted_by_us && let Err(e) = system::dismount_iso(ctx, &mounted_iso) {
         ctx.log(format!("Warnung: {e:#}"));
