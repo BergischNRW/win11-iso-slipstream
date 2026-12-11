@@ -185,8 +185,9 @@ mod win {
     const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x8;
     /// `DismLogErrorsWarningsInfo`
     const LOG_LEVEL: i32 = 2;
-    /// `DISM_MOUNT_READWRITE`, `DISM_COMMIT_IMAGE`, `DISM_DISCARD_IMAGE`
+    /// `DISM_MOUNT_READWRITE`, `DISM_MOUNT_READONLY`, `DISM_COMMIT_IMAGE`, `DISM_DISCARD_IMAGE`
     const MOUNT_READWRITE: u32 = 0;
+    const MOUNT_READONLY: u32 = 1;
     const COMMIT: u32 = 0;
     const DISCARD: u32 = 1;
     /// `DismImageIndex`
@@ -514,6 +515,12 @@ mod win {
             "mount" => {
                 let (wim, index, dir) = (arg(a, 0)?, arg(a, 1)?, arg(a, 2)?);
                 let index: u32 = index.parse().map_err(|_| plain(E_FAIL))?;
+                // optional viertes Argument „ro“: schreibgeschützt einbinden (nur lesen)
+                let flags = match a.get(3).map(String::as_str) {
+                    None => MOUNT_READWRITE,
+                    Some("ro") => MOUNT_READONLY,
+                    Some(_) => return Err(plain(E_FAIL)),
+                };
                 // SAFETY: nullterminierte Pfade, Ereignis/Callback gültig
                 ok(unsafe {
                     (api.mount)(
@@ -522,7 +529,7 @@ mod win {
                         index,
                         std::ptr::null(),
                         BY_INDEX,
-                        MOUNT_READWRITE,
+                        flags,
                         cancel,
                         Some(progress),
                         none,

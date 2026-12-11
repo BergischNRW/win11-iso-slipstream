@@ -7,11 +7,16 @@
 //! ```text
 //! win11-iso-slipstream build-iso <Quellordner> <Ziel.iso> [--label NAME] [--efi-noprompt]
 //! win11-iso-slipstream run --iso <Quell.iso> --work <Arbeitsordner> [--out <Ziel.iso> --keep 1,6
-//!                     [--update <Datei>]... [--netfx3] [--cleanup] [--efi-noprompt] [--label NAME]]
-//! win11-iso-slipstream search --iso <Quell.iso> --work <Arbeitsordner> [--download]
+//!                     [--update <Datei>]... [--netfx3] [--cleanup] [--efi-noprompt] [--label NAME]
+//!                     [--media-update [--safe-os <cab>]... [--setup-du <cab>]...] [--boot-2011]]
+//! win11-iso-slipstream search --iso <Quell.iso> --work <Arbeitsordner> [--media-update] [--download]
 //! ```
 //!
-//! `run` ohne `--keep` liest die ISO nur ein und listet die Editionen. Unter Windows ist die
+//! `run` ohne `--keep` liest die ISO nur ein und listet die Editionen. `--media-update` aktualisiert
+//! zusätzlich WinRE, boot.wim und die Setup-Dateien (wie der Schalter „Setup und Wiederherstellung
+//! aktualisieren“); `--safe-os` und `--setup-du` nehmen die Dynamic Updates dafür auf. Standard sind
+//! wie in der Oberfläche die UEFI-Bootdateien mit 2023-Zertifikat; `--boot-2011` lässt die
+//! Bootdateien der Quell-ISO unverändert. Unter Windows ist die
 //! Konsolenausgabe des GUI-Programms nicht sichtbar; das Protokoll steht in `protokoll.log`.
 
 mod catalog;
@@ -21,6 +26,7 @@ mod download;
 mod gui;
 mod iso;
 mod job;
+mod secureboot;
 mod system;
 mod update;
 
@@ -84,8 +90,9 @@ fn cli_build_iso(args: &[String]) -> anyhow::Result<()> {
 fn cli_run(args: &[String]) -> anyhow::Result<()> {
     let (mut iso_path, mut work, mut out, mut label) = (None, None, None, None);
     let mut keep: Option<Vec<u32>> = None;
-    let mut updates = Vec::new();
+    let (mut updates, mut safe_os, mut setup_du) = (Vec::new(), Vec::new(), Vec::new());
     let (mut netfx3, mut cleanup, mut efi_noprompt) = (false, false, false);
+    let (mut media_update, mut boot_2023) = (false, true);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = || {
@@ -99,6 +106,10 @@ fn cli_run(args: &[String]) -> anyhow::Result<()> {
             "--out" => out = Some(PathBuf::from(value()?)),
             "--label" => label = Some(value()?),
             "--update" => updates.push(PathBuf::from(value()?)),
+            "--safe-os" => safe_os.push(PathBuf::from(value()?)),
+            "--setup-du" => setup_du.push(PathBuf::from(value()?)),
+            "--media-update" => media_update = true,
+            "--boot-2011" => boot_2023 = false,
             "--keep" => {
                 let list = value()?
                     .split(',')
@@ -116,6 +127,9 @@ fn cli_run(args: &[String]) -> anyhow::Result<()> {
     let (Some(source_iso), Some(work_dir)) = (iso_path, work) else {
         anyhow::bail!("--iso und --work sind erforderlich");
     };
+    if !media_update && (!safe_os.is_empty() || !setup_du.is_empty()) {
+        anyhow::bail!("--safe-os und --setup-du erfordern --media-update");
+    }
 
     let analysis = run_job(|tx, cancel| {
         job::spawn_analyze(
@@ -153,6 +167,10 @@ fn cli_run(args: &[String]) -> anyhow::Result<()> {
                 netfx3,
                 cleanup,
                 efi_noprompt,
+                media_update,
+                boot_2023,
+                safe_os,
+                setup_du,
             },
             tx,
             cancel,
@@ -164,13 +182,14 @@ fn cli_run(args: &[String]) -> anyhow::Result<()> {
 
 /// Liest die ISO ein, sucht passende Updates im Katalog und lädt sie optional herunter.
 fn cli_search(args: &[String]) -> anyhow::Result<()> {
-    let (mut iso_path, mut work, mut download) = (None, None, false);
+    let (mut iso_path, mut work, mut download, mut media_update) = (None, None, false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--iso" => iso_path = it.next().map(PathBuf::from),
             "--work" => work = it.next().map(PathBuf::from),
             "--download" => download = true,
+            "--media-update" => media_update = true,
             other => anyhow::bail!("Unbekannte Option: {other}"),
         }
     }
@@ -196,6 +215,7 @@ fn cli_search(args: &[String]) -> anyhow::Result<()> {
             job::SearchConfig {
                 work_dir: work_dir.clone(),
                 image,
+                media_update,
             },
             tx,
             cancel,

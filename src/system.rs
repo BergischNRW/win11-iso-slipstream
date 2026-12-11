@@ -296,6 +296,73 @@ pub fn free_space(_dir: &Path) -> Option<u64> {
     None
 }
 
+/// Dateiattribute (`FILE_ATTRIBUTE_*`) für [`file_attributes`] / [`set_file_attributes`].
+pub const ATTR_HIDDEN: u32 = 0x2;
+pub const ATTR_SYSTEM: u32 = 0x4;
+pub const ATTR_ARCHIVE: u32 = 0x20;
+pub const ATTR_NORMAL: u32 = 0x80;
+
+/// Dateiattribute einer Datei (nur Windows; sonst `None`).
+#[cfg(windows)]
+pub fn file_attributes(path: &Path) -> Option<u32> {
+    use std::os::windows::fs::MetadataExt;
+    fs::metadata(path).ok().map(|m| m.file_attributes())
+}
+
+#[cfg(not(windows))]
+pub fn file_attributes(_path: &Path) -> Option<u32> {
+    None
+}
+
+/// Setzt die Dateiattribute (z. B. versteckt/System bei winre.wim). Unter anderen Systemen wird
+/// nur der Schreibschutz entsprechend gesetzt.
+#[cfg(windows)]
+pub fn set_file_attributes(path: &Path, attrs: u32) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetFileAttributesW(name: *const u16, attrs: u32) -> i32;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: nullterminierter Pfad
+    if unsafe { SetFileAttributesW(wide.as_ptr(), attrs) } == 0 {
+        bail!(
+            "Kann die Attribute von {} nicht setzen: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn set_file_attributes(path: &Path, attrs: u32) -> Result<()> {
+    let mut p = fs::metadata(path)?.permissions();
+    // FILE_ATTRIBUTE_READONLY
+    p.set_readonly(attrs & 0x1 != 0);
+    fs::set_permissions(path, p)?;
+    Ok(())
+}
+
+/// Entfernt den Schreibschutz einer vorhandenen Datei (fehlt sie, passiert nichts).
+pub fn make_writable(path: &Path) -> Result<()> {
+    let Ok(md) = fs::metadata(path) else {
+        return Ok(());
+    };
+    if md.permissions().readonly() {
+        let mut p = md.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        p.set_readonly(false);
+        fs::set_permissions(path, p).with_context(|| {
+            format!(
+                "Kann den Schreibschutz von {} nicht entfernen",
+                path.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
 /// Startet ein Programm ohne Konsolenfenster mit umgeleiteter Ausgabe; stderr wird in einem
 /// eigenen Thread gesammelt (sonst kann ein volles stderr-Rohr den Prozess blockieren).
 fn spawn_piped(program: &str, raw: &[String]) -> Result<(Child, JoinHandle<Vec<u8>>)> {

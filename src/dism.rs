@@ -25,6 +25,9 @@ const E_ABORTED: i32 = 0x800704D3_u32 as i32;
 const E_DISK_FULL: i32 = 0x80070070_u32 as i32;
 /// Element nicht gefunden – beim LCU im Test auch die Folge eines vollen Datenträgers.
 const E_NOT_FOUND: i32 = 0x80070490_u32 as i32;
+/// Modul nicht gefunden (HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND)). Laut Microsoft bekannt, wenn das
+/// kumulative Update (als Träger des Servicing Stack) in WinRE bzw. boot.wim eingespielt wird.
+pub const E_MOD_NOT_FOUND: i32 = 0x8007007E_u32 as i32;
 /// Neustart erforderlich – bei Offline-Images ohne Bedeutung (Exit-Code von dism.exe bzw. HRESULT).
 const REBOOT_REQUIRED: i32 = 3010;
 const REBOOT_REQUIRED_HR: i32 = 0x80070BC2_u32 as i32;
@@ -49,6 +52,8 @@ pub struct Package {
 pub enum PackageResult {
     Installed,
     NotApplicable,
+    /// 0x8007007E, nur wenn beim Aufruf ausdrücklich toleriert (WinRE, boot.wim)
+    ModNotFound,
 }
 
 fn arg(key: &str, path: &Path) -> String {
@@ -213,7 +218,23 @@ fn image_info(r: &ImageRec) -> ImageInfo {
 }
 
 /// Exportiert einen Index in eine (neue oder bestehende) WIM. Funktioniert auch für ESD → WIM.
-pub fn export(ctx: &JobCtx, src: &Path, index: u32, dst: &Path, log_dir: &Path) -> Result<()> {
+/// `bootable` markiert den exportierten Index in der Ziel-WIM als bootfähig (`/Bootable`, nur für
+/// Windows-PE-Images: boot.wim, WinRE). Das Boot-Flag gehört zum WIM-Header und wird beim Export
+/// sonst nicht übernommen.
+pub fn export(
+    ctx: &JobCtx,
+    src: &Path,
+    index: u32,
+    dst: &Path,
+    bootable: bool,
+    log_dir: &Path,
+) -> Result<()> {
+    let args = export_args(src, index, dst, !dst.exists(), bootable);
+    let out = dism(ctx, args, log_dir)?;
+    check(&out, &format!("Export von Index {index}"))
+}
+
+fn export_args(src: &Path, index: u32, dst: &Path, create: bool, bootable: bool) -> Vec<String> {
     let mut args = vec![
         "/Export-Image".into(),
         arg("SourceImageFile", src),
@@ -221,18 +242,66 @@ pub fn export(ctx: &JobCtx, src: &Path, index: u32, dst: &Path, log_dir: &Path) 
         arg("DestinationImageFile", dst),
     ];
     // Kompression nur beim Anlegen angeben; beim Anhängen gilt die der bestehenden Datei.
-    if !dst.exists() {
+    if create {
         args.push("/Compress:max".into());
     }
+    if bootable {
+        args.push("/Bootable".into());
+    }
     args.push("/CheckIntegrity".into());
-    let out = dism(ctx, args, log_dir)?;
-    check(&out, &format!("Export von Index {index}"))
+    args
+}
+
+/// Liest den bootfähigen Index aus dem WIM-Header (0 = keiner markiert).
+pub fn boot_index(wim: &Path) -> Result<u32> {
+    use std::io::Read;
+    let mut header = [0u8; WIM_HEADER_LEN];
+    std::fs::File::open(wim)
+        .and_then(|mut f| f.read_exact(&mut header))
+        .map_err(|e| {
+            anyhow::anyhow!("Kann den WIM-Header von {} nicht lesen: {e}", wim.display())
+        })?;
+    parse_boot_index(&header)
+        .ok_or_else(|| anyhow::anyhow!("{} ist keine gültige WIM-Datei", wim.display()))
+}
+
+/// Länge des WIM-Headers; darin liegt der Boot-Index (u32, little endian) bei Offset 0x78.
+const WIM_HEADER_LEN: usize = 208;
+const WIM_BOOT_INDEX_OFFSET: usize = 0x78;
+
+fn parse_boot_index(header: &[u8]) -> Option<u32> {
+    if header.len() < WIM_HEADER_LEN || &header[..8] != b"MSWIM\0\0\0" {
+        return None;
+    }
+    let raw = &header[WIM_BOOT_INDEX_OFFSET..WIM_BOOT_INDEX_OFFSET + 4];
+    Some(u32::from_le_bytes(raw.try_into().ok()?))
 }
 
 pub fn mount(ctx: &JobCtx, wim: &Path, index: u32, dir: &Path, log_dir: &Path) -> Result<()> {
     let args = vec![wim.into(), index.to_string().into(), dir.into()];
     let out = api(ctx, log_dir, "mount", args)?;
     out.check(&format!("Einbinden von Index {index}"), Some(log_dir))
+}
+
+/// Bindet einen Index schreibgeschützt ein (nur zum Lesen von Dateien; danach mit Verwerfen aushängen).
+pub fn mount_readonly(
+    ctx: &JobCtx,
+    wim: &Path,
+    index: u32,
+    dir: &Path,
+    log_dir: &Path,
+) -> Result<()> {
+    let args = vec![
+        wim.into(),
+        index.to_string().into(),
+        dir.into(),
+        "ro".into(),
+    ];
+    let out = api(ctx, log_dir, "mount", args)?;
+    out.check(
+        &format!("Schreibgeschütztes Einbinden von Index {index}"),
+        Some(log_dir),
+    )
 }
 
 pub fn unmount(ctx: &JobCtx, dir: &Path, commit: bool, log_dir: &Path) -> Result<()> {
@@ -252,10 +321,21 @@ pub fn enable_netfx3(ctx: &JobCtx, dir: &Path, sxs: &Path, log_dir: &Path) -> Re
     out.check(".NET Framework 3.5 aktivieren", Some(log_dir))
 }
 
-pub fn add_package(ctx: &JobCtx, dir: &Path, pkg: &Path, log_dir: &Path) -> Result<PackageResult> {
+/// Spielt ein Paket ein. `tolerate_mod_not_found`: 0x8007007E nicht als Fehler werten (nur WinRE
+/// und boot.wim, siehe [`E_MOD_NOT_FOUND`]).
+pub fn add_package(
+    ctx: &JobCtx,
+    dir: &Path,
+    pkg: &Path,
+    log_dir: &Path,
+    tolerate_mod_not_found: bool,
+) -> Result<PackageResult> {
     let out = api(ctx, log_dir, "add", vec![dir.into(), pkg.into()])?;
     if out.hr == E_NOT_APPLICABLE {
         return Ok(PackageResult::NotApplicable);
+    }
+    if tolerate_mod_not_found && out.hr == E_MOD_NOT_FOUND {
+        return Ok(PackageResult::ModNotFound);
     }
     let name = pkg
         .file_name()
@@ -391,6 +471,36 @@ mod tests {
         let e = edition(&r);
         assert_eq!((e.index, e.name.as_str()), (6, "Windows 11 Pro"));
         assert_eq!(image_info(&r).display(), "26300.9457 (x64)");
+    }
+
+    #[test]
+    fn export_marks_bootable_index() {
+        let a = export_args(Path::new("a.wim"), 2, Path::new("b.wim"), true, true);
+        assert_eq!(
+            a,
+            vec![
+                "/Export-Image",
+                "/SourceImageFile:\"a.wim\"",
+                "/SourceIndex:2",
+                "/DestinationImageFile:\"b.wim\"",
+                "/Compress:max",
+                "/Bootable",
+                "/CheckIntegrity",
+            ]
+        );
+        let a = export_args(Path::new("a.wim"), 1, Path::new("b.wim"), false, false);
+        assert!(!a.iter().any(|x| x == "/Bootable" || x == "/Compress:max"));
+    }
+
+    #[test]
+    fn reads_boot_index_from_header() {
+        let mut h = vec![0u8; WIM_HEADER_LEN];
+        h[..8].copy_from_slice(b"MSWIM\0\0\0");
+        h[WIM_BOOT_INDEX_OFFSET..WIM_BOOT_INDEX_OFFSET + 4].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(parse_boot_index(&h), Some(2));
+        h[0] = b'X';
+        assert_eq!(parse_boot_index(&h), None);
+        assert_eq!(parse_boot_index(&[0u8; 16]), None);
     }
 
     #[test]

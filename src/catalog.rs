@@ -19,6 +19,10 @@ pub enum Kind {
     Cumulative,
     /// Kumulatives Update für .NET Framework
     DotNet,
+    /// Safe OS Dynamic Update (.cab) für WinRE
+    SafeOs,
+    /// Setup Dynamic Update (.cab) für die Setup-Dateien im Ordner `sources` des Mediums
+    SetupDu,
 }
 
 /// Eine Zeile der Katalog-Suche.
@@ -96,21 +100,151 @@ fn fetch(ctx: &JobCtx, tmp: &Path, url: &str, form: Option<&[(&str, String)]>) -
 // Suche
 // ---------------------------------------------------------------------------
 
-/// Sucht das neueste kumulative Update und das neueste .NET-Update passend zum Image.
-pub fn search(ctx: &JobCtx, info: &ImageInfo, tmp: &Path) -> Result<Vec<Offer>> {
+/// Sucht das neueste kumulative Update und das neueste .NET-Update passend zum Image. Mit
+/// `media_update` zusätzlich die Dynamic Updates für WinRE (Safe OS) und Setup; ein Fehler dabei
+/// ist nur eine Warnung, die übrigen Ergebnisse bleiben nutzbar.
+pub fn search(
+    ctx: &JobCtx,
+    info: &ImageInfo,
+    tmp: &Path,
+    media_update: bool,
+) -> Result<Vec<Offer>> {
     let query = format!("Cumulative Update Windows 11 {} {}", info.arch, info.build);
-    ctx.log(format!("Suche im Microsoft Update Catalog: „{query}“"));
-    let url = format!("{BASE}/Search.aspx?q={}", url_encode(&query));
-    let page = fetch(ctx, tmp, &url, None)?;
-    let rows = parse_search(&page);
+    let rows = query_rows(ctx, tmp, &query)?;
     if rows.is_empty() {
-        if page.contains("noResultText") || page.contains("did not return any results") {
-            bail!("Der Katalog hat zu „{query}“ nichts gefunden");
-        }
-        bail!("Die Antwort des Update Catalog ließ sich nicht auswerten (Seitenaufbau geändert?)");
+        bail!("Der Katalog hat zu „{query}“ nichts gefunden");
     }
     ctx.log(format!("{} Treffer im Katalog", rows.len()));
-    Ok(select_offers(&rows, info))
+    let mut offers = select_offers(&rows, info);
+    if media_update {
+        let lcu_version = offers
+            .iter()
+            .find(|o| o.kind == Kind::Cumulative)
+            .and_then(|o| version_of(&o.title));
+        let versions = du_versions(lcu_version, info.build);
+        for kind in [Kind::SafeOs, Kind::SetupDu] {
+            match search_du(ctx, info, tmp, kind, &versions) {
+                Ok(Some(o)) => offers.push(o),
+                Ok(None) => {}
+                Err(e) => ctx.log(format!(
+                    "Warnung: Suche nach dem {} fehlgeschlagen: {e:#}",
+                    du_name(kind)
+                )),
+            }
+        }
+    }
+    Ok(offers)
+}
+
+/// Eine Suchanfrage an den Katalog; leere Liste = keine Treffer.
+fn query_rows(ctx: &JobCtx, tmp: &Path, query: &str) -> Result<Vec<Row>> {
+    ctx.log(format!("Suche im Microsoft Update Catalog: „{query}“"));
+    let url = format!("{BASE}/Search.aspx?q={}", url_encode(query));
+    let page = fetch(ctx, tmp, &url, None)?;
+    let rows = parse_search(&page);
+    if rows.is_empty()
+        && !(page.contains("noResultText") || page.contains("did not return any results"))
+    {
+        bail!("Die Antwort des Update Catalog ließ sich nicht auswerten (Seitenaufbau geändert?)");
+    }
+    Ok(rows)
+}
+
+fn du_name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::SafeOs => "Safe OS Dynamic Update",
+        Kind::SetupDu => "Setup Dynamic Update",
+        Kind::Cumulative => "kumulativen Update",
+        Kind::DotNet => ".NET-Update",
+    }
+}
+
+/// Versionen, unter denen die Dynamic Updates gesucht werden (in dieser Reihenfolge). 25H2 hat
+/// keine eigenen Titel, sondern wird über die 24H2-Titel bedient; bei neueren Versionen (z. B.
+/// 26H2) zuerst die eigenen Titel, sonst ebenfalls 24H2. Ohne Version aus dem Titel des
+/// kumulativen Updates gilt die Zuordnung der Builds 26100/26200/26300.
+pub fn du_versions(version: Option<String>, build: u32) -> Vec<String> {
+    let version = version.or_else(|| {
+        match build {
+            26100 => Some("24H2"),
+            26200 => Some("25H2"),
+            26300 => Some("26H2"),
+            _ => None,
+        }
+        .map(str::to_string)
+    });
+    let mut out = Vec::new();
+    if let Some(v) = version
+        && v != "25H2"
+    {
+        out.push(v);
+    }
+    if build >= 26100 && !out.iter().any(|v| v == "24H2") {
+        out.push("24H2".to_string());
+    }
+    out
+}
+
+/// Sucht das neueste Dynamic Update einer Art; je Version eine Katalogabfrage, bis etwas passt.
+fn search_du(
+    ctx: &JobCtx,
+    info: &ImageInfo,
+    tmp: &Path,
+    kind: Kind,
+    versions: &[String],
+) -> Result<Option<Offer>> {
+    let words = match kind {
+        Kind::SafeOs => "Safe OS Dynamic Update",
+        Kind::SetupDu => "Setup Dynamic Update",
+        Kind::Cumulative | Kind::DotNet => return Ok(None),
+    };
+    let mut last_err = None;
+    for v in versions {
+        ctx.check_cancel()?;
+        let query = format!("{words} Windows 11 {v} {}", info.arch);
+        match query_rows(ctx, tmp, &query) {
+            Ok(rows) => {
+                if let Some(o) = select_du(&rows, &info.arch, kind, v) {
+                    return Ok(Some(o));
+                }
+                ctx.log(format!("Kein {} für Version {v} gefunden", du_name(kind)));
+            }
+            Err(e) => {
+                ctx.log(format!("Warnung: {e:#}"));
+                last_err = Some(e);
+            }
+        }
+    }
+    match last_err {
+        Some(e) => Err(e),
+        None => Ok(None),
+    }
+}
+
+/// Wählt das neueste Dynamic Update der Art `kind` für die Version `version` (mehrere Ausgaben
+/// im Monat möglich: neuestes Datum, bei Gleichstand höhere KB-Nummer).
+pub fn select_du(rows: &[Row], arch: &str, kind: Kind, version: &str) -> Option<Offer> {
+    let kb_num = |r: &Row| -> u64 {
+        kb_of(&r.title)
+            .and_then(|k| k[2..].parse().ok())
+            .unwrap_or(0)
+    };
+    rows.iter()
+        .filter(|r| {
+            classify(&r.title, arch) == Some(kind)
+                && version_of(&r.title).as_deref() == Some(version)
+        })
+        .max_by_key(|r| (date_key(&r.date), kb_num(r)))
+        .map(|r| Offer {
+            kind,
+            id: r.id.clone(),
+            title: r.title.clone(),
+            kb: kb_of(&r.title).unwrap_or_default(),
+            date: r.date.clone(),
+            size: r.size,
+            build: None,
+            newer: None,
+        })
 }
 
 fn url_encode(s: &str) -> String {
@@ -233,19 +367,27 @@ fn version_of(title: &str) -> Option<String> {
 
 fn classify(title: &str, arch: &str) -> Option<Kind> {
     let t = title.to_lowercase();
-    if [
-        "preview",
-        "dynamic update",
-        "hotpatch",
-        "server",
-        "azure stack",
-    ]
-    .iter()
-    .any(|w| t.contains(w))
+    // „server“ trifft auch „Microsoft server operating system“ (Server-Ausgaben der Dynamic Updates).
+    if ["preview", "hotpatch", "server", "azure stack"]
+        .iter()
+        .any(|w| t.contains(w))
     {
         return None;
     }
     if !t.contains("windows 11") {
+        return None;
+    }
+    // Dynamic Updates sind nie kumulative oder .NET-Updates (Ausschluss für LCU/.NET).
+    if t.contains("dynamic update") {
+        if !t.contains(&format!("for {arch}-based systems")) {
+            return None;
+        }
+        if t.contains("safe os dynamic update for windows 11") {
+            return Some(Kind::SafeOs);
+        }
+        if t.contains("setup dynamic update for windows 11") {
+            return Some(Kind::SetupDu);
+        }
         return None;
     }
     if t.contains("cumulative update for windows 11")
@@ -285,7 +427,7 @@ pub fn select_offers(rows: &[Row], info: &ImageInfo) -> Vec<Offer> {
         let build = build_of(&r.title);
         let newer = match kind {
             Kind::Cumulative => build.map(|(_, rev)| rev > info.revision),
-            Kind::DotNet => None,
+            Kind::DotNet | Kind::SafeOs | Kind::SetupDu => None,
         };
         offers.push(Offer {
             kind,
@@ -501,6 +643,100 @@ mod tests {
         let ordered = order_files(files, "KB5135566");
         assert!(ordered[0].file_name.contains("kb5043080"));
         assert!(ordered[1].file_name.contains("kb5135566"));
+    }
+
+    const SAFE_X64: &str = "2026-12 Safe OS Dynamic Update for Windows 11, version 24H2 for x64-based Systems (KB5135568)";
+    const SETUP_X64: &str = "2026-11 Setup Dynamic Update for Windows 11, version 26H2 for x64-based Systems (KB5135609)";
+
+    #[test]
+    fn classifies_dynamic_updates() {
+        assert_eq!(classify(SAFE_X64, "x64"), Some(Kind::SafeOs));
+        assert_eq!(classify(SETUP_X64, "x64"), Some(Kind::SetupDu));
+        // arm64-Ausgabe passt nicht zu x64 (und umgekehrt)
+        let safe_arm = SAFE_X64.replace("x64-based", "arm64-based");
+        assert_eq!(classify(&safe_arm, "x64"), None);
+        assert_eq!(classify(&safe_arm, "arm64"), Some(Kind::SafeOs));
+        assert_eq!(classify(SAFE_X64, "arm64"), None);
+        // Server-Ausgaben
+        assert_eq!(
+            classify(
+                "2026-12 Safe OS Dynamic Update for Microsoft server operating system, version 24H2 for x64-based Systems (KB5135570)",
+                "x64"
+            ),
+            None
+        );
+        assert_eq!(
+            classify(
+                "2026-11 Setup Dynamic Update for Windows 11, version 24H2 and Microsoft server operating system for x64-based Systems (KB1)",
+                "x64"
+            ),
+            None
+        );
+        // Ausschluss „dynamic update“ greift weiter für LCU/.NET
+        assert_eq!(
+            classify(
+                "2026-12 Dynamic Update for Windows 11, version 26H2 Cumulative Update for x64-based Systems (KB2)",
+                "x64"
+            ),
+            None
+        );
+        assert_eq!(
+            classify(
+                "2026-12 Cumulative Update for Windows 11, version 26H2 for x64-based Systems (KB5135566) (26300.10248)",
+                "x64"
+            ),
+            Some(Kind::Cumulative)
+        );
+    }
+
+    #[test]
+    fn selects_newest_dynamic_update() {
+        const A: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+        const B: &str = "bbbbbbbb-0000-4000-8000-000000000002";
+        const C: &str = "cccccccc-0000-4000-8000-000000000003";
+        const D: &str = "dddddddd-0000-4000-8000-000000000004";
+        const E: &str = "eeeeeeee-0000-4000-8000-000000000005";
+        let p = [
+            row(A, "2026-11 Safe OS Dynamic Update for Windows 11, version 24H2 for x64-based Systems (KB5132000)", "11/11/2026"),
+            row(B, SAFE_X64, "12/8/2026"),
+            // zweite Ausgabe im selben Monat, gleiches Datum → höhere KB gewinnt
+            row(C, "2026-12 Safe OS Dynamic Update for Windows 11, version 24H2 for x64-based Systems (KB5135500)", "12/8/2026"),
+            row(D, "2026-12 Safe OS Dynamic Update for Windows 11, version 24H2 for arm64-based Systems (KB5135569)", "12/9/2026"),
+            row(E, SETUP_X64, "11/25/2026"),
+        ]
+        .concat();
+        let rows = parse_search(&p);
+        assert_eq!(rows.len(), 5);
+        let safe = select_du(&rows, "x64", Kind::SafeOs, "24H2").unwrap();
+        assert_eq!(safe.id, B);
+        assert_eq!(safe.kb, "KB5135568");
+        assert_eq!(safe.newer, None);
+        assert_eq!(safe.build, None);
+        // keine 26H2-Titel für Safe OS → nichts
+        assert!(select_du(&rows, "x64", Kind::SafeOs, "26H2").is_none());
+        let setup = select_du(&rows, "x64", Kind::SetupDu, "26H2").unwrap();
+        assert_eq!(setup.kb, "KB5135609");
+        assert_eq!(
+            select_du(&rows, "arm64", Kind::SafeOs, "24H2").unwrap().id,
+            D
+        );
+    }
+
+    #[test]
+    fn dynamic_update_versions() {
+        // 25H2 hat keine eigenen Titel → 24H2
+        assert_eq!(du_versions(Some("25H2".into()), 26200), vec!["24H2"]);
+        assert_eq!(du_versions(None, 26200), vec!["24H2"]);
+        // 26H2 bevorzugt, sonst 24H2
+        assert_eq!(
+            du_versions(Some("26H2".into()), 26300),
+            vec!["26H2", "24H2"]
+        );
+        assert_eq!(du_versions(None, 26300), vec!["26H2", "24H2"]);
+        assert_eq!(du_versions(Some("24H2".into()), 26100), vec!["24H2"]);
+        // ältere Versionen nur mit eigenen Titeln
+        assert_eq!(du_versions(Some("23H2".into()), 22631), vec!["23H2"]);
+        assert!(du_versions(None, 22631).is_empty());
     }
 
     #[test]

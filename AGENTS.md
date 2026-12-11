@@ -18,7 +18,12 @@ Diese Punkte nicht ohne ausdrücklichen Auftrag ändern:
 - **Zielplattform nur Windows 10/11**, nur **Windows-11-ISOs**. Entwickelt wird auch auf macOS/Linux per Cross-Compile.
 - **Nur x64-Build** (`x86_64-pc-windows-gnu`). Auf Windows on ARM läuft die exe über die x64-Emulation; einen eigenen
   ARM64-Build gibt es nicht.
-- Updates werden **nur in install.wim** eingespielt, nicht in boot.wim oder winre.wim.
+- Updates werden standardmäßig **nur in install.wim** eingespielt. WinRE, boot.wim und Setup Dynamic Update nur mit
+  dem Schalter **„Setup und Wiederherstellung aktualisieren“** (`media_update`, standardmäßig **aus**).
+- **ResetBase** bleibt im install.wim (Microsoft nennt dort nur StartComponentCleanup ohne ResetBase).
+- **„UEFI-Start mit 2023-Zertifikat“** (`boot_2023`) ist standardmäßig **an**: UEFI-Bootdateien des Mediums kommen
+  aus der ersten Edition (`Windows\Boot\EFI_EX`, `Windows\Boot\DVD_EX\EFI\en-US`). Fehlt eine Datei, ist das ein
+  Fehler – kein stilles Zurückfallen auf die 2011-Dateien.
 - **Eigener ISO-Writer** (`src/iso.rs`) statt oscdimg/Windows ADK.
 - **Renderer wgpu** (DirectX 12), nicht glow/OpenGL. glow wäre rund 5 MB kleiner. Auf Rechnern ohne 3D-Treiber (RDP
   ohne GPU, VMs ohne 3D-Beschleunigung, Server) gibt es aber oft nur OpenGL 1.1, und das Fenster würde nicht starten.
@@ -43,6 +48,7 @@ Diese Punkte nicht ohne ausdrücklichen Auftrag ändern:
 | `src/download.rs` | Download per aria2 (Fallback curl), Prüfsummen, erlaubte Hosts |
 | `src/update.rs` | Programm-Update über GitHub-Releases (Prüfen, Laden, SHA-256, Selbsttausch, Neustart) |
 | `src/iso.rs` | ISO-Writer: ISO 9660 + UDF 1.02 + El Torito (BIOS und UEFI) |
+| `src/secureboot.rs` | Zertifizierungsstelle einer UEFI-Bootdatei aus dem Authenticode-Block (PE32/PE32+, eingebettet in efisys.bin) |
 | `build.rs` | Admin-Manifest und Programm-Icon (`assets/`) |
 
 ## Bauen und prüfen
@@ -141,6 +147,30 @@ anderen Systemen sind nur Kompilieren, Tests und der CLI-Befehl `build-iso` sinn
 - Ein voller Datenträger zeigt sich beim Einspielen eines LCU als `0x80070070` oder `0x80070490` („Element nicht
   gefunden“); die Ursache steht dann in `dism.log` („ERROR_DISK_FULL“).
 
+## Dynamic Update (WinRE, boot.wim, Setup) – Stolperfallen
+
+- Reihenfolge nach Microsoft „Update Windows installation media with Dynamic Update“:
+  - **WinRE** (einmal aus Edition 1, gleichzeitig zur eingebundenen Edition in `mount-re`): nur das Ziel-LCU
+    (Servicing-Stack-Träger) → Safe OS DU (Pflicht, wenn angegeben) → Bereinigung mit ResetBase → Commit → Export in
+    eine neue Datei → vor dem Speichern jeder Edition nach `Windows\System32\Recovery\winre.wim` kopieren
+    (Attribute versteckt/System vorher entfernen, danach wieder setzen).
+  - **install.wim** wie bisher; danach **boot.wim** (`mount-boot`, alle Indizes): LCU → Bereinigung → `setup.exe`/
+    `setuphost.exe` aus dem Index mit `sources\setup.exe` sichern → Commit → alle Indizes exportieren.
+  - WinRE und boot.wim bekommen **kein Checkpoint-Update** (nur die letzte Nicht-.NET-Datei, `media_target`): einzeln
+    eingespielt scheitert KB5043080 in WinPE mit `0x80070057` („mismatched boot drive and win dir paths“), auch mit
+    neuerem DISM; das Ziel-LCU allein geht. Microsofts Beispielskript macht es genauso.
+  - **Setup DU**: `expand.exe <cab> -F:* <iso>\sources`, **danach** die gesicherten Setup-Programme aus boot.wim
+    darüberkopieren (Version muss zur boot.wim passen).
+  - Zuletzt die 2023-Bootdateien einsetzen und ihr Zertifikat protokollieren/prüfen.
+- In WinRE und boot.wim ist `0x8007007E` beim LCU laut Microsoft bekannt → nur Warnung; ebenso `0x800F081E`.
+  Im install.wim bleibt `0x8007007E` ein Fehler.
+- **Keine Bootdateien aus boot.wim** (`bootmgfw.efi`, `bootmgr.efi`, `boot.stl`) aufs Medium kopieren, anders als
+  Microsofts Beispielskript: Das wären 2011-signierte Dateien über den 2023-Dateien.
+- .NET-Updates nur ins install.wim. Arten im Katalog: `Kind::SafeOs`, `Kind::SetupDu`; 25H2 hat keine eigenen
+  DU-Titel (24H2-Titel nutzen), arm64- und Server-Ausgaben ausfiltern. Die GUI ordnet Dateien nur über die
+  Katalog-Art zu; von Hand hinzugefügte .cab gehen ins install.wim.
+- Hängende Einbindungen in `mount-re`/`mount-boot` räumt `prepare_work_dir` wie beim `mount`-Ordner auf.
+
 ## ISO-Writer testen (ohne Windows)
 
 - `win11-iso-slipstream build-iso <Quellordner> <Ziel.iso> [--label NAME] [--efi-noprompt]`, Ergebnis einbinden und
@@ -168,6 +198,8 @@ montags Cargo und GitHub Actions; die Rust-Version in `build.yml` wird von Hand 
 ## Offene Punkte
 
 - Windows-Installation von einer erzeugten ISO bis zum Desktop
+- „Setup und Wiederherstellung aktualisieren“ und „UEFI-Start mit 2023-Zertifikat“ unter Windows (bisher nur
+  Unit-Tests); UEFI-Start mit den 2023-Bootdateien
 - Lauf auf x64-Hardware (bisher Windows 11 ARM64 mit x64-Image)
 - Darstellung bei Skalierung über 100 %
 - Wechsel Hell/Dunkel bei laufendem Programm

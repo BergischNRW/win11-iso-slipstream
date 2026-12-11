@@ -78,6 +78,10 @@ mod glyph {
     pub const BROOM: char = '\u{EA99}';
     pub const POWER: char = '\u{E7E8}';
     pub const CODE: char = '\u{E943}';
+    /// „UpdateRestore“ – Setup und Wiederherstellung (WinRE, boot.wim)
+    pub const UPDATE_RESTORE: char = '\u{E777}';
+    /// „Shield“ – Secure Boot / UEFI-Zertifikat
+    pub const SHIELD: char = '\u{EA18}';
     pub const CHECK: char = '\u{E73E}';
     pub const ERROR: char = '\u{E783}';
 }
@@ -108,6 +112,8 @@ struct Palette {
     teal: Color32,
     /// .NET-Update (Erkennungsfarbe von .NET)
     violet: Color32,
+    /// Dynamic Updates für Setup und WinRE („Safe OS“, „Setup“)
+    orange: Color32,
 }
 
 /// Akzentpalette des Systems, einmal beim Start gelesen.
@@ -142,6 +148,8 @@ impl Palette {
                 accent_text: sys.map_or(c(153, 235, 255), |p| p[0]),
                 teal: c(94, 216, 200),
                 violet: c(199, 174, 255),
+                // Kontrast 7,6:1 auf der Karte (43), 5,6:1 auf der eigenen 14-%-Tönung
+                orange: c(255, 170, 110),
             }
         } else {
             // Im hellen Modus „Dark1“ (Text darauf weiß)
@@ -165,6 +173,8 @@ impl Palette {
                 accent_text: sys.map_or(c(0, 62, 146), |p| p[5]),
                 teal: c(0, 112, 102),
                 violet: c(107, 63, 181),
+                // Kontrast 6,0:1 auf der Karte (251), 4,8:1 auf der eigenen 14-%-Tönung
+                orange: c(168, 64, 0),
             }
         }
     }
@@ -510,17 +520,19 @@ fn toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     resp
 }
 
-/// Einstellung als eigene Zeile: Symbol, Titel, Beschreibung, Schalter rechts.
+/// Einstellung als eigene Zeile: Symbol, Titel, Beschreibung, Schalter rechts. `tip` erscheint
+/// beim Überfahren der Beschreibung (sonst die Beschreibung selbst).
 fn option_card(
     ui: &mut egui::Ui,
     fonts: Fonts,
     g: char,
     title: &str,
     subtitle: &str,
+    tip: Option<&str>,
     on: &mut bool,
 ) {
     card(ui, |ui| {
-        card_header(ui, fonts, g, title, subtitle, None, |ui| {
+        card_header(ui, fonts, g, title, subtitle, tip, |ui| {
             toggle(ui, on);
         });
     });
@@ -687,7 +699,7 @@ struct App {
     searched: bool,
 
     updates: Vec<PathBuf>,
-    /// Art der aus dem Katalog geladenen Update-Dateien (Checkpoint / Kumulativ / .NET)
+    /// Art der aus dem Katalog geladenen Update-Dateien (Checkpoint / Kumulativ / .NET / Safe OS / Setup)
     update_kinds: std::collections::HashMap<PathBuf, &'static str>,
     /// Zusammengehörige Dateien eines Katalog-Downloads (kumulatives Update samt Checkpoint)
     update_group: std::collections::HashMap<PathBuf, u32>,
@@ -696,6 +708,10 @@ struct App {
     netfx3: bool,
     cleanup: bool,
     efi_noprompt: bool,
+    /// WinRE, boot.wim und Setup-Dateien aktualisieren (Dynamic Update)
+    media_update: bool,
+    /// UEFI-Bootdateien mit „Windows UEFI CA 2023“
+    boot_2023: bool,
 
     /// Zuletzt automatisch vorgeschlagene Ziel-ISO (wird beim Quellwechsel mitgeführt)
     auto_output: String,
@@ -753,6 +769,8 @@ impl Default for App {
             netfx3: true,
             cleanup: true,
             efi_noprompt: false,
+            media_update: false,
+            boot_2023: true,
             auto_output: String::new(),
             close_after_job: false,
             phase: Phase::Idle,
@@ -980,6 +998,7 @@ impl App {
             job::spawn_analyze(cfg, tx, self.cancel.clone(), repaint);
         } else {
             self.phase = Phase::Building;
+            let (updates, safe_os, setup_du) = self.routed_updates();
             let cfg = BuildConfig {
                 source_iso: PathBuf::from(self.source_iso.trim()),
                 work_dir: PathBuf::from(self.work_dir.trim()),
@@ -991,10 +1010,14 @@ impl App {
                     .filter(|(_, on)| *on)
                     .map(|(e, _)| e.index)
                     .collect(),
-                updates: self.updates.clone(),
+                updates,
                 netfx3: self.netfx3,
                 cleanup: self.cleanup,
                 efi_noprompt: self.efi_noprompt,
+                media_update: self.media_update,
+                boot_2023: self.boot_2023,
+                safe_os,
+                setup_du,
             };
             // analyzed wird erst bei Event::WorkDirChanged zurückgesetzt – scheitert die
             // Vorprüfung, bleibt der Arbeitsordner unverändert und muss nicht neu eingelesen werden.
@@ -1013,6 +1036,7 @@ impl App {
         let cfg = SearchConfig {
             work_dir: PathBuf::from(self.work_dir.trim()),
             image,
+            media_update: self.media_update,
         };
         job::spawn_search(cfg, tx, self.cancel.clone(), repaint);
     }
@@ -1099,9 +1123,16 @@ impl App {
                 Event::Downloaded { offer_id, files } => {
                     if let Some((o, _)) = self.offers.iter().find(|(o, _)| o.id == offer_id) {
                         let kb = o.kb.to_lowercase();
-                        let group = self.next_group;
+                        let mut group = self.next_group;
                         self.next_group += 1;
                         for f in &files {
+                            // Jede Dynamic-Update-Datei bildet eine eigene Gruppe
+                            if matches!(o.kind, Kind::SafeOs | Kind::SetupDu)
+                                && self.update_group.values().any(|&g| g == group)
+                            {
+                                group = self.next_group;
+                                self.next_group += 1;
+                            }
                             self.update_group.insert(f.clone(), group);
                             let name = f
                                 .file_name()
@@ -1109,6 +1140,8 @@ impl App {
                                 .unwrap_or_default();
                             let kind = match o.kind {
                                 Kind::DotNet => ".NET",
+                                Kind::SafeOs => KIND_SAFE_OS,
+                                Kind::SetupDu => KIND_SETUP,
                                 // Ohne KB-Nummer lässt sich Checkpoint und Kumulativ nicht unterscheiden
                                 Kind::Cumulative if kb.is_empty() => continue,
                                 // Weitere Dateien eines kumulativen Updates sind Checkpoint-Updates
@@ -1144,6 +1177,21 @@ impl App {
         } else {
             self.rx = Some(rx);
         }
+    }
+
+    /// Update-Dateien nach Ziel: (install.wim, Safe OS Dynamic Updates, Setup Dynamic Updates).
+    /// Maßgeblich ist die Art aus dem Katalog-Download; von Hand hinzugefügte Dateien (auch .cab
+    /// ohne Art) gehen wie bisher ins install.wim.
+    fn routed_updates(&self) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
+        let (mut install, mut safe_os, mut setup) = (Vec::new(), Vec::new(), Vec::new());
+        for u in &self.updates {
+            match self.update_kinds.get(u).copied() {
+                Some(KIND_SAFE_OS) => safe_os.push(u.clone()),
+                Some(KIND_SETUP) => setup.push(u.clone()),
+                _ => install.push(u.clone()),
+            }
+        }
+        (install, safe_os, setup)
     }
 
     /// Update-Liste in Gruppen: aufeinanderfolgende Dateien desselben Katalog-Downloads bilden eine
@@ -1270,6 +1318,16 @@ impl App {
                 "eine Update-Datei steht doppelt in der Liste (gleicher Name) – eine entfernen"
                     .to_string(),
             );
+        }
+        if !self.media_update {
+            let (_, safe_os, setup) = self.routed_updates();
+            if !safe_os.is_empty() || !setup.is_empty() {
+                b.push(
+                    "Safe-OS- bzw. Setup-Update in der Liste, aber „Setup und Wiederherstellung \
+                     aktualisieren“ ist aus"
+                        .to_string(),
+                );
+            }
         }
         if self.analyzed
             && self.netfx3
@@ -1707,10 +1765,15 @@ impl App {
                             resp.on_disabled_hover_text(r);
                         }
                         (None, Some(info)) => {
+                            let extra = if self.media_update {
+                                " sowie Safe OS und Setup Dynamic Update"
+                            } else {
+                                ""
+                            };
                             search = resp
                                 .on_hover_text(format!(
                                     "Sucht im Microsoft Update Catalog das neueste kumulative Update \
-                                     und .NET-Update für Build {}",
+                                     und .NET-Update{extra} für Build {}",
                                     info.display()
                                 ))
                                 .clicked();
@@ -1765,6 +1828,11 @@ impl App {
                 .collect();
             let line = if kinds.contains(&Some(".NET")) {
                 Some(p.violet)
+            } else if kinds
+                .iter()
+                .any(|k| matches!(k, Some(KIND_SAFE_OS | KIND_SETUP)))
+            {
+                Some(p.orange)
             } else if kinds
                 .iter()
                 .any(|k| matches!(k, Some("Kumulativ" | "Checkpoint")))
@@ -1891,6 +1959,8 @@ impl App {
                             let kind = match o.kind {
                                 Kind::Cumulative => "Kumulativ",
                                 Kind::DotNet => ".NET",
+                                Kind::SafeOs => KIND_SAFE_OS,
+                                Kind::SetupDu => KIND_SETUP,
                             };
                             ui.horizontal(|ui| {
                                 ui.checkbox(on, "").on_hover_text(&o.title);
@@ -1949,6 +2019,7 @@ impl App {
             glyph::CODE,
             ".NET Framework 3.5 aktivieren",
             "aus sources\\sxs der ISO",
+            None,
             &mut self.netfx3,
         );
         option_card(
@@ -1957,7 +2028,34 @@ impl App {
             glyph::BROOM,
             "Komponentenbereinigung (/ResetBase)",
             "kleinere ISO; eingespielte Updates lassen sich danach nicht mehr deinstallieren",
+            None,
             &mut self.cleanup,
+        );
+        option_card(
+            ui,
+            fonts,
+            glyph::UPDATE_RESTORE,
+            "Setup und Wiederherstellung aktualisieren",
+            "boot.wim, WinRE und Setup-Dateien – dauert deutlich länger",
+            Some(
+                "Spielt das kumulative Update auch in WinRE und boot.wim ein, dazu Safe OS und Setup \
+                 Dynamic Update (aus der Update-Liste bzw. der Katalogsuche). Ablauf nach Microsoft \
+                 „Update Windows installation media with Dynamic Update“.",
+            ),
+            &mut self.media_update,
+        );
+        option_card(
+            ui,
+            fonts,
+            glyph::SHIELD,
+            "UEFI-Start mit 2023-Zertifikat",
+            "Windows UEFI CA 2023 – aus: Bootdateien wie in der Quell-ISO (2011)",
+            Some(
+                "Geräte, die das 2011-Zertifikat gesperrt haben, starten nur Medien mit \
+                 2023-Zertifikat. Geräte ohne das 2023-Zertifikat in der Firmware starten nur Medien \
+                 mit 2011-Zertifikat.",
+            ),
+            &mut self.boot_2023,
         );
         option_card(
             ui,
@@ -1965,6 +2063,7 @@ impl App {
             glyph::POWER,
             "UEFI-Start ohne Tastendruck",
             "kein „Press any key to boot from CD or DVD“ (efisys_noprompt.bin)",
+            None,
             &mut self.efi_noprompt,
         );
     }
@@ -2172,8 +2271,12 @@ impl App {
     }
 }
 
+/// Markierung der Dynamic Updates (Katalog-Art „Safe OS“ bzw. „Setup“).
+const KIND_SAFE_OS: &str = "Safe OS";
+const KIND_SETUP: &str = "Setup";
+
 /// Kleine Markierung für die Art eines Updates: Türkis für das kumulative Update samt Checkpoint,
-/// Violett für .NET. Selbst gezeichnet,
+/// Violett für .NET, Orange für die Dynamic Updates (Safe OS, Setup). Selbst gezeichnet,
 /// damit sie unabhängig von der Zeilenhöhe klein bleibt.
 /// `aligned`: einheitliche Breite (die von „Checkpoint“), damit danach folgende Texte bündig stehen.
 fn badge(ui: &mut egui::Ui, text: &str, aligned: bool) {
@@ -2181,6 +2284,7 @@ fn badge(ui: &mut egui::Ui, text: &str, aligned: bool) {
     let color = match text {
         "Kumulativ" | "Checkpoint" => p.teal,
         ".NET" => p.violet,
+        KIND_SAFE_OS | KIND_SETUP => p.orange,
         _ => p.weak,
     };
     let fill = color.gamma_multiply(0.14);
@@ -2409,6 +2513,97 @@ mod tests {
         assert_eq!(app.update_groups(), vec![0..2]);
         assert_eq!(app.update_kinds.get(&cp), Some(&"Checkpoint"));
         assert_eq!(app.update_kinds.get(&cu), Some(&"Kumulativ"));
+    }
+
+    #[test]
+    fn new_switch_defaults() {
+        let app = App::default();
+        assert!(
+            !app.media_update,
+            "Setup und Wiederherstellung standardmäßig aus"
+        );
+        assert!(
+            app.boot_2023,
+            "UEFI-Start mit 2023-Zertifikat standardmäßig an"
+        );
+    }
+
+    #[test]
+    fn dynamic_updates_are_routed_and_grouped_singly() {
+        let mut app = app_with(vec![]);
+        let mut cu = offer("cu-id", Kind::Cumulative);
+        cu.kb = "KB5135566".into();
+        let mut safe = offer("safe-id", Kind::SafeOs);
+        safe.kb = "KB5135568".into();
+        let mut setup = offer("setup-id", Kind::SetupDu);
+        setup.kb = "KB5135609".into();
+        app.offers = vec![(cu, true), (safe, true), (setup, true)];
+        let f = |n: &str| PathBuf::from(format!("C:\\d\\{n}"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.rx = Some(rx);
+        for (id, files) in [
+            (
+                "cu-id",
+                vec![
+                    f("windows11.0-kb5043080-x64.msu"),
+                    f("windows11.0-kb5135566-x64.msu"),
+                ],
+            ),
+            ("safe-id", vec![f("windows11.0-kb5135568-x64.cab")]),
+            (
+                "setup-id",
+                vec![f("windows11.0-kb5135609-x64.cab"), f("zweite.cab")],
+            ),
+        ] {
+            tx.send(Event::Downloaded {
+                offer_id: id.into(),
+                files,
+            })
+            .unwrap();
+        }
+        // von Hand hinzugefügte .cab ohne Art → install.wim
+        app.poll();
+        app.add_updates([f("ssu-handarbeit.cab")]);
+        assert_eq!(
+            app.update_kinds.get(&f("windows11.0-kb5135568-x64.cab")),
+            Some(&"Safe OS")
+        );
+        assert_eq!(app.update_kinds.get(&f("zweite.cab")), Some(&"Setup"));
+        // Kumulativ samt Checkpoint als Gruppe, jede Dynamic-Update-Datei einzeln
+        assert_eq!(app.update_groups(), vec![0..2, 2..3, 3..4, 4..5, 5..6]);
+
+        let (install, safe_os, setup) = app.routed_updates();
+        assert_eq!(
+            install,
+            vec![
+                f("windows11.0-kb5043080-x64.msu"),
+                f("windows11.0-kb5135566-x64.msu"),
+                f("ssu-handarbeit.cab")
+            ]
+        );
+        assert_eq!(safe_os, vec![f("windows11.0-kb5135568-x64.cab")]);
+        assert_eq!(
+            setup,
+            vec![f("windows11.0-kb5135609-x64.cab"), f("zweite.cab")]
+        );
+    }
+
+    #[test]
+    fn dynamic_updates_need_media_switch() {
+        let reason = |app: &App| {
+            app.build_blockers()
+                .iter()
+                .any(|b| b.contains("„Setup und Wiederherstellung aktualisieren“ ist aus"))
+        };
+        let mut app = App::default();
+        let cab = PathBuf::from("C:\\d\\windows11.0-kb5135568-x64.cab");
+        app.updates = vec![cab.clone()];
+        // ohne Art (von Hand): kein Sperrgrund
+        assert!(!reason(&app));
+        app.update_kinds.insert(cab, "Safe OS");
+        assert!(reason(&app));
+        app.media_update = true;
+        assert!(!reason(&app));
     }
 
     #[test]

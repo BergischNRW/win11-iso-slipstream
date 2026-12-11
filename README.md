@@ -13,6 +13,10 @@ Grafisches Werkzeug, das eine Windows-11-ISO auf den aktuellen Stand bringt und 
 - **Editionen auswählen**: nicht benötigte Indexe werden entfernt
 - **install.esd → install.wim** wird automatisch umgewandelt
 - **Aufräumen**: Komponentenbereinigung mit `/ResetBase` und abschließender Neu-Export der WIM (entfernt ersetzte Dateien)
+- **Setup und Wiederherstellung** (optional): kumulatives Update auch in WinRE und boot.wim, dazu Safe OS und Setup
+  Dynamic Update – nach Microsofts Anleitung „Update Windows installation media with Dynamic Update“
+- **UEFI-Start mit 2023-Zertifikat**: UEFI-Bootdateien des Mediums aus dem Image übernehmen, signiert über
+  „Windows UEFI CA 2023“
 - **Eigener ISO-Writer** (bootfähig für BIOS und UEFI, UDF 1.02). Das Windows ADK bzw. `oscdimg.exe` wird nicht benötigt.
 
 Die Schritte entsprechen den Befehlen aus
@@ -47,7 +51,9 @@ Windows SmartScreen beim ersten Start warnen. Prüfsumme kontrollieren:
    Dateien hinzufügen („Hinzufügen“ oder Drag & Drop), mit den Pfeilen sortieren (erscheinen beim Überfahren einer Zeile): Servicing Stack Update (SSU) vor
    dem kumulativen Update; bei Checkpoint-Updates zuerst das Checkpoint-Update. Aus dem Katalog geladene Dateien
    sind als Checkpoint, Kumulativ oder .NET markiert. Checkpoint- und kumulatives Update eines Downloads bilden eine
-   Gruppe (gemeinsame Linie, ein ✕) und werden nur zusammen verschoben oder entfernt.
+   Gruppe (gemeinsame Linie, ein ✕) und werden nur zusammen verschoben oder entfernt. Ist „Setup und
+   Wiederherstellung aktualisieren“ eingeschaltet, sucht der Katalog zusätzlich Safe OS und Setup Dynamic Update;
+   diese Dateien sind als „Safe OS“ bzw. „Setup“ markiert und stehen jeweils einzeln.
 5. **Optionen** prüfen und **ISO aktualisieren** starten.
 
 Der Hauptknopf unten rechts zeigt jeweils den nächsten Schritt („ISO einlesen“, dann „ISO aktualisieren“, während
@@ -74,6 +80,62 @@ bzw. dunkle Apps (auch die Titelleiste). Knöpfe und Schalter nutzen die Akzentf
 kommen aus dem Windows-Schriftordner und sind nicht im Programm enthalten: Segoe UI Variable (sonst Segoe UI),
 Segoe Fluent Icons (Windows 10: Segoe MDL2 Assets), im Protokoll Cascadia Mono bzw. Consolas.
 
+**Optionen**
+
+| Schalter | Standard | Wirkung |
+|---|---|---|
+| .NET Framework 3.5 aktivieren | an | NetFx3 aus `sources\sxs` in jeder Edition |
+| Komponentenbereinigung (/ResetBase) | an | kleinere install.wim; Updates danach nicht mehr deinstallierbar |
+| Setup und Wiederherstellung aktualisieren | aus | WinRE, boot.wim und Setup-Dateien des Mediums (siehe unten); dauert deutlich länger |
+| UEFI-Start mit 2023-Zertifikat | an | UEFI-Bootdateien des Mediums mit „Windows UEFI CA 2023“ (aus: wie in der Quell-ISO) |
+| UEFI-Start ohne Tastendruck | aus | `efisys_noprompt.bin` statt `efisys.bin` |
+
+**Setup und Wiederherstellung aktualisieren** (Schalter, standardmäßig aus)
+- **WinRE** (`Windows\System32\Recovery\winre.wim` in install.wim) wird einmal aus der ersten Edition kopiert und
+  bearbeitet: kumulatives Update (es bringt den Servicing Stack mit), danach das Safe OS Dynamic Update (Pflicht, wenn angegeben), Komponentenbereinigung
+  mit `/ResetBase` und Export in eine neue, kleinere Datei. Diese Fassung ersetzt vor dem Speichern WinRE in jeder
+  Edition (Attribute versteckt/System bleiben erhalten).
+- **boot.wim**: in jedem Index kumulatives Update, Bereinigung mit `/ResetBase`, danach alle Indizes
+  neu exportieren. Aus dem Index mit `sources\setup.exe` (normal Index 2) sichert das Tool `setup.exe` und, falls
+  vorhanden, `setuphost.exe`.
+- **Setup Dynamic Update**: wird mit `expand.exe <cab> -F:* <ISO-Inhalt>\sources` entpackt. Danach kommen die
+  gesicherten `setup.exe`/`setuphost.exe` aus boot.wim nach `sources`, weil ihre Version zur boot.wim passen muss.
+- Die Bootdateien aus boot.wim (`bootmgfw.efi`, `bootmgr.efi`, `boot.stl`) kopiert das Tool – anders als Microsofts
+  Beispielskript – **nicht** aufs Medium: Das wären 2011-signierte Dateien, die die 2023-Bootdateien wieder
+  überschreiben würden.
+- WinRE und boot.wim bekommen wie in Microsofts Beispielskript **nur das letzte kumulative Update** der Liste (die
+  letzte Nicht-.NET-Datei), keine Checkpoint-Updates: Einzeln eingespielt scheitert ein Checkpoint-Update in WinPE,
+  wenn das Image schon neuer ist (getestet mit KB5043080: `0x80070057`). Ist ein Medium älter als das
+  Checkpoint-Update, bricht das kumulative Update in WinRE/boot.wim vermutlich mit einer Fehlermeldung ab (nicht
+  getestet); dann „Setup und Wiederherstellung aktualisieren“ ausschalten.
+- .NET-Updates gehen nur ins install.wim. In WinRE und boot.wim gelten zwei Meldungen nur als Warnung:
+  `0x8007007E` beim kumulativen Update (laut Microsoft bekannt) und „nicht zutreffend“ (`0x800F081E`).
+- Steht kein kumulatives Update in der Liste, werden WinRE und boot.wim nur bereinigt (WinRE ggf. mit dem Safe OS
+  Dynamic Update).
+- **Von Hand hinzugefügte `.cab`-Dateien** haben keine Art und gehen wie bisher ins install.wim. Safe OS und Setup
+  Dynamic Update werden nur als solche erkannt, wenn sie über die Katalogsuche geladen wurden (in der Kommandozeile:
+  `--safe-os` bzw. `--setup-du`).
+- Zeitbedarf in einem Testlauf (eine Edition): WinRE etwa 4,5 min, boot.wim etwa 9 min, Setup Dynamic Update wenige
+  Sekunden – zusätzlich zur Bearbeitung von install.wim. Der Platzbedarf ist nicht gemessen.
+
+**UEFI-Start mit 2023-Zertifikat** (Schalter, standardmäßig an)
+- Hintergrund: Die Microsoft-Zertifizierungsstelle „Microsoft Windows Production PCA 2011“, über die die Bootdateien
+  bisheriger Windows-Medien signiert sind, ist am 19.10.2026 abgelaufen; Nachfolger ist „Windows UEFI CA 2023“
+  (Microsoft KB5025885 und KB5132953). Geräte, die das 2011-Zertifikat gesperrt haben, starten nur Medien mit
+  2023-Zertifikat; Geräte ohne das 2023-Zertifikat in der Firmware nur Medien mit 2011-Zertifikat.
+- Bei den geprüften Windows-11-ISOs sind `efi\boot\bootx64.efi` und die Bootmanager in `efisys*.bin` nur über die
+  2011-Stelle signiert. install.wim enthält die 2023-Fassungen. Mit dem Schalter kopiert das Tool aus der ersten
+  Edition (nach den Updates) `Windows\Boot\EFI_EX\bootmgfw_EX.efi` → `efi\boot\bootx64.efi` sowie
+  `Windows\Boot\DVD_EX\EFI\en-US\efisys_EX.bin` bzw. `efisys_noprompt_EX.bin` → `efi\microsoft\boot\efisys.bin`
+  bzw. `efisys_noprompt.bin`. Fehlt eine dieser Dateien im Image, bricht der Lauf mit einer Meldung ab (kein stilles
+  Zurückfallen). Wird sonst keine Edition bearbeitet, bindet das Tool die erste Edition nur schreibgeschützt ein.
+- `cdboot*.efi` und `bootmgr.efi` im Wurzelordner bleiben unverändert: Der UEFI-Start der ISO läuft über den
+  Bootmanager in `efisys.bin`, der die Startkonfiguration selbst liest; für `bootmgr.efi` liefert das Image keine
+  2023-Fassung.
+- Vor dem Schreiben der ISO protokolliert das Tool, über welche Stelle `bootx64.efi`, `efisys.bin` und
+  `efisys_noprompt.bin` signiert sind (Namen im Authenticode-Block, bei `efisys*.bin` der eingebetteten PE-Datei; die
+  Signatur selbst wird nicht geprüft). Mit eingeschaltetem Schalter ist eine Datei ohne 2023-Zertifikat ein Fehler.
+
 **Programm-Update**
 - Beim Start prüft das Programm im Hintergrund, ob es auf GitHub ein neueres Release gibt. Vorabversionen
   (Pre-Releases, dazu gehören alle Patch-Versionen X.Y.Z mit Z > 0) werden ignoriert. Wenn ja, erscheint oben ein Hinweis mit „Herunterladen und neu starten“.
@@ -87,7 +149,10 @@ Segoe Fluent Icons (Windows 10: Segoe MDL2 Assets), im Protokoll Cascadia Mono b
 - Quelle ist der [Microsoft Update Catalog](https://www.catalog.update.microsoft.com). Er hat keine offizielle
   Schnittstelle; das Tool wertet die Suchseite aus. Ändert Microsoft den Seitenaufbau, kann die Suche ausfallen –
   Updates lassen sich dann weiterhin von Hand hinzufügen.
-- Angeboten wird je Art nur das neueste Update (ohne Vorschau-Updates). Ist das kumulative Update nicht neuer als der
+- Angeboten wird je Art nur das neueste Update (ohne Vorschau-Updates). Mit „Setup und Wiederherstellung
+  aktualisieren“ kommen Safe OS und Setup Dynamic Update (x64, ohne Server-Ausgaben) dazu; gesucht wird unter der
+  Windows-Version des kumulativen Updates, ersatzweise unter 24H2 (25H2 hat keine eigenen Titel). Scheitert diese
+  Suche, gibt es nur eine Warnung. Ist das kumulative Update nicht neuer als der
   Stand der ISO, ist es nicht vorausgewählt. Nötige Checkpoint-Updates (ab 24H2) kommen automatisch mit und stehen
   in der Liste vor dem kumulativen Update.
 - Downloads landen in `<Arbeitsordner>\downloads` und bleiben dort für weitere Läufe. Jede Datei wird per SHA-1
@@ -131,8 +196,12 @@ dafür keine Funktion hat. Die Tabelle nennt die entsprechenden dism.exe-Befehle
 | Aufräumen | `dism /Image:… /Cleanup-Image /StartComponentCleanup /ResetBase` (`_DismCleanImage`, nicht dokumentiert) |
 | .NET 3.5 | `dism /Image:… /Enable-Feature /FeatureName:NetFx3 /All /LimitAccess /Source:…\sources\sxs` (`DismEnableFeature`) |
 | .NET-Updates | `dism /Image:… /Add-Package /PackagePath:…` (`DismAddPackage`, Dateien mit `-ndp` im Namen) |
+| WinRE (Schalter) | Kopie von `winre.wim` einbinden, `/Add-Package` (Updates, Safe OS DU), Bereinigung, `/Commit`, `/Export-Image`; vor dem Speichern jeder Edition zurückkopieren |
 | Speichern | `dism /Unmount-Image /MountDir:… /Commit` (`DismUnmountImage`, bei Fehler verwerfen) |
 | Verkleinern | alle Indexe erneut per `/Export-Image` in eine neue install.wim |
+| boot.wim (Schalter) | je Index einbinden, `/Add-Package`, Bereinigung, `setup.exe` sichern, `/Commit`; alle Indexe per `/Export-Image` neu |
+| Setup DU (Schalter) | `expand.exe <cab> -F:* …\sources`, danach `setup.exe`/`setuphost.exe` aus boot.wim |
+| Bootdateien 2023 | Dateien aus der ersten Edition (`Windows\Boot\…`) nach `efi\…` kopieren, Zertifikat protokollieren |
 | ISO schreiben | eigener Writer (siehe unten) |
 
 Die Reihenfolge folgt Microsofts Anleitung „Update Windows installation media with Dynamic Update“:
@@ -161,6 +230,18 @@ win11-iso-slipstream build-iso <Quellordner> <Ziel.iso> --label CPBA_X64FRE_DE-D
 ```
 
 (Unter Windows ist die Konsolenausgabe des GUI-Programms nicht sichtbar.)
+
+Der ganze Ablauf lässt sich unter Windows auch ohne Oberfläche starten (Protokoll in `protokoll.log`):
+
+```text
+win11-iso-slipstream run --iso <Quell.iso> --work <Arbeitsordner> --out <Ziel.iso> --keep 1,6
+    [--update <Datei>]... [--netfx3] [--cleanup] [--efi-noprompt] [--label NAME]
+    [--media-update [--safe-os <cab>]... [--setup-du <cab>]...] [--boot-2011]
+win11-iso-slipstream search --iso <Quell.iso> --work <Arbeitsordner> [--media-update] [--download]
+```
+
+`--media-update` entspricht „Setup und Wiederherstellung aktualisieren“, `--boot-2011` schaltet „UEFI-Start mit
+2023-Zertifikat“ aus (Standard wie in der Oberfläche: an).
 
 ## Bauen
 
@@ -207,6 +288,7 @@ Release-Seite.
 | DISM-Ablauf | Windows 11 (ARM64) mit x64-Image, Edition Pro: kumulatives Update 26300.9457 → 26300.9974, .NET 3.5, .NET 4.8.1-Rollup, Bereinigung und neue ISO fehlerfrei; Ergebnis per Paketliste gegengeprüft |
 | DISM API | derselbe Ablauf über die DISM API (Hilfsprozess, DLL aus dem Windows ADK) fehlerfrei; Ergebnis mit dism.exe gegengeprüft (Build 26300.9974, keine ersetzten Pakete übrig, .NET 3.5 „Enable Pending“); Abbruch beim Einbinden greift, verwaiste Einbindung danach aufgeräumt; `install.esd` lesbar |
 | Oberfläche | Windows 11 (ARM64-VM): Einlesen, Update-Suche und Download, Abbruch und Schließen; helle und dunkle Darstellung |
+| Setup und Wiederherstellung, 2023-Bootdateien | Gesamtlauf unter Windows (26H2, Build 26300.9457, eine Edition) mit kumulativem Update, Safe OS und Setup Dynamic Update fehlerfrei; danach geprüft: boot.wim und WinRE auf dem neuen Stand, `setup.exe` passt zur boot.wim, Bootdateien mit „Windows UEFI CA 2023“. Start in QEMU bis zur Spracheinstellung von Windows Setup: BIOS, UEFI, UEFI mit Secure Boot und 2023-Zertifikat in der Firmware; mit nur 2011 in der Firmware wird die ISO wie erwartet abgewiesen. Echte Hardware: nicht getestet |
 | Noch offen | Windows-Installation von einer erzeugten ISO bis zum Desktop; Lauf auf x64-Hardware; Darstellung bei Skalierung über 100 % |
 
 ## Quellen
@@ -217,7 +299,12 @@ Release-Seite.
 - aria2 1.37.0: [GitHub-Release](https://github.com/aria2/aria2/releases/tag/release-1.37.0); SHA-256 der ZIP-Datei
   abgeglichen mit [winget-pkgs `aria2.aria2` 1.37.0](https://github.com/microsoft/winget-pkgs/tree/master/manifests/a/aria2/aria2/1.37.0) (abgerufen 09.12.2026)
 - Microsoft Learn: [Update Windows installation media with Dynamic Update](https://learn.microsoft.com/en-us/windows/deployment/update/media-dynamic-update)
-  (Reihenfolge OS-Updates → Bereinigung → .NET, Umgang mit `0x800F0806`; Stand der Seite 04.08.2026, abgerufen 08.12.2026)
+  (Reihenfolge OS-Updates → Bereinigung → .NET, Umgang mit `0x800F0806`; WinRE, boot.wim, Safe OS und Setup Dynamic
+  Update, `0x8007007E`; Stand der Seite 04.08.2026, abgerufen 08.12. und 10.12.2026)
+- Microsoft Learn: Checkpoint-Updates im Update Catalog (Stand der Seite 19.11.2026, abgerufen 10.12.2026)
+- Microsoft KB5025885 und KB5132953: Secure-Boot-Zertifikate 2011/2023 (abgerufen 10.12.2026)
+- Microsoft Update Catalog: Titel der Safe OS und Setup Dynamic Updates (z. B. KB5135568, KB5135609; Stand 12/2026)
+- Microsoft PE/COFF-Spezifikation: Datenverzeichnis „Certificate Table“ (Security Directory)
 - ECMA-167 3rd Edition (Volume and File Structure), OSTA UDF 1.02
 - ECMA-119 (ISO 9660), El Torito Bootable CD-ROM Format Specification 1.0
 - Struktur der Original-Microsoft-ISO (Bootkatalog: BIOS 8 Sektoren, UEFI 1 Sektor), selbst ausgelesen
