@@ -240,15 +240,51 @@ Segoe Fluent Icons (Windows 10: Segoe MDL2 Assets), im Protokoll Cascadia Mono b
   einem Standby dauerhaft hängen. Abhilfe: Programm beenden, dann in einer Admin-Konsole
   `dism /Unmount-Image /MountDir:<Arbeitsordner>\mount /Discard` und `dism /Cleanup-Mountpoints` ausführen
   und den Lauf neu starten.
-- Virenscanner und Windows-Suche greifen auf den eingebundenen Mount-Ordner zu und bremsen DISM. Es ist hilfreich,
-  den Arbeitsordner (mit Freigabe der IT) vom Echtzeitschutz und von der Indizierung auszunehmen. Weil DISM seine
-  Arbeitsdateien ebenfalls dort ablegt, genügt dafür ein einziger Ausschluss.
+- Virenscanner und Windows-Suche greifen auf die eingebundenen Images zu und bremsen DISM, am stärksten beim
+  Speichern einer Edition. Für Microsoft Defender gibt es eine eng gefasste Ausnahme, siehe „Microsoft Defender“
+  unten. Den Arbeitsordner nicht in die Windows-Suche aufnehmen.
 - „Abbrechen“ wirkt beim Einbinden nach kurzer Zeit. Ein Update, das gerade eingespielt wird, bricht DISM nur in
   manchen Phasen ab, sonst läuft es zu Ende (im Test bis zu 22 Minuten). Hart beendet wird DISM nie, das würde das
   eingebundene Image beschädigen. Danach verwirft das Tool die Änderungen an der Edition und hängt sie aus.
 - Bei Windows 11 ab 24H2 mit Checkpoint-Updates das Checkpoint-Update **vor** dem aktuellen kumulativen Update
   in die Liste stellen. Das Tool spielt jede Datei einzeln aus einem eigenen Ordner ein, weil DISM sonst beim
   Durchsuchen des Ordners an MSU-Dateien über 4 GiB scheitert (`0x80070057`, „file too big“).
+
+**Microsoft Defender**
+
+Beim Speichern einer Edition liest DISM jede Datei im eingebundenen Image, und der Echtzeitschutz prüft jede davon
+beim Öffnen. Das kann aus wenigen Minuten eine halbe Stunde oder mehr machen; im Extremfall wirkt das Tool, als ob
+es hängt. Die Dateien öffnet dabei das Tool selbst (DISM läuft in einem Hilfsprozess des Tools). Prozess-Ausschlüsse
+für `dism.exe` oder `DismHost.exe` helfen deshalb nicht.
+
+Messung auf einem Testsystem (Windows 11 ARM64, Defender aktiv, gleicher Lauf mit drei Updates, .NET 3.5,
+Bereinigung sowie Setup und Wiederherstellung):
+
+| | ohne Ausnahme | mit Ausnahme unten |
+|---|---|---|
+| Edition speichern | 22–28 min | 6,5 min |
+| ganzer Lauf | 52–60 min | 34 min |
+| Prüfzeit von Defender im Arbeitsordner (Leistungsaufzeichnung, summiert über alle Threads) | 1.177 s | 59 s |
+
+Empfohlen ist eine **kontextbezogene Ausnahme**: nur die drei Mount-Ordner und nur für Zugriffe durch das Tool.
+Alles andere im Arbeitsordner (ISO-Kopie, Updates, Protokolle) prüft Defender weiter; greift ein anderes Programm
+auf die Mount-Ordner zu, wird es ebenfalls geprüft. Für die MSI-Installation mit Standardordner lauten die Einträge:
+
+```
+C:\ProgramData\win11-iso-slipstream\arbeit\mount\:{PathType:folder,Process:"C:\Program Files\win11-iso-slipstream\win11-iso-slipstream.exe"}
+C:\ProgramData\win11-iso-slipstream\arbeit\mount-re\:{PathType:folder,Process:"C:\Program Files\win11-iso-slipstream\win11-iso-slipstream.exe"}
+C:\ProgramData\win11-iso-slipstream\arbeit\mount-boot\:{PathType:folder,Process:"C:\Program Files\win11-iso-slipstream\win11-iso-slipstream.exe"}
+```
+
+- Lokal setzen (Admin-PowerShell): `Add-MpPreference -ExclusionPath '<Eintrag>'`, entfernen mit
+  `Remove-MpPreference -ExclusionPath '<Eintrag>'`. Verwaltete Geräte: als Pfad-Ausschluss über die Verwaltung
+  (z. B. Intune oder Gruppenrichtlinie) verteilen; dass das Format über jeden dieser Wege angenommen wird, ist nicht
+  getestet. Die App „Windows-Sicherheit“ zeigt kontextbezogene Ausnahmen nicht an.
+- Voraussetzung laut Microsoft: Defender ist der aktive Virenscanner, Plattform 4.18.2205.7 oder neuer.
+- Anderer Arbeitsordner: die drei Pfade anpassen. Einzelne exe: `Process` auf den Pfad der exe setzen und die exe
+  in einen Ordner legen, in den nur Administratoren schreiben können – sonst könnte ein anderes Programm unter
+  ihrem Namen die Ausnahme nutzen. Bei der MSI-Installation ist das durch `C:\Program Files` erfüllt.
+- Andere Virenscanner oder EDR-Produkte brauchen eine vergleichbare Ausnahme; getestet ist nur Defender.
 
 ## Ablauf intern
 
@@ -373,7 +409,7 @@ Release-Seite.
 | DISM API | derselbe Ablauf über die DISM API (Hilfsprozess, DLL aus dem Windows ADK) fehlerfrei; Ergebnis mit dism.exe gegengeprüft (Build 26300.9974, keine ersetzten Pakete übrig, .NET 3.5 „Enable Pending“); Abbruch beim Einbinden greift, verwaiste Einbindung danach aufgeräumt; `install.esd` lesbar |
 | Oberfläche | Windows 11 (ARM64-VM): Einlesen, Update-Suche und Download, Abbruch und Schließen; helle und dunkle Darstellung |
 | Setup und Wiederherstellung, 2023-Bootdateien | Gesamtlauf unter Windows (26H2, Build 26300.9457, eine Edition) mit kumulativem Update, Safe OS und Setup Dynamic Update fehlerfrei; danach geprüft: boot.wim und WinRE auf dem neuen Stand, `setup.exe` passt zur boot.wim, Bootdateien mit „Windows UEFI CA 2023“. Start in QEMU bis zur Spracheinstellung von Windows Setup: BIOS, UEFI, UEFI mit Secure Boot und 2023-Zertifikat in der Firmware; mit nur 2011 in der Firmware wird die ISO wie erwartet abgewiesen. Echte Hardware: nicht getestet |
-| MSI-Installation (ab 0.6.0) | Unter Windows 11 (ARM64, x64-MSI per Emulation) mit WiX 5.0.2 gebaut, `wix msi validate` nur mit den erwarteten Warnungen ICE61 (gleiche Version ersetzt frühere) und ICE69 (Verknüpfung in eigener Komponente); Installation, Startmenü-Eintrag, Rechte des Datenordners (nur SYSTEM und Administratoren, Vererbung getrennt), Upgrade auf eine höhere Version (auch bei geöffnetem Programm, das dabei weiterläuft), Downgrade-Sperre und Deinstallation samt Datenordner geprüft; ein vorab von einem Benutzer angelegter oder umgeleiteter Datenordner wird abgelehnt und bei der Deinstallation nicht angefasst. Noch nicht getestet: Programm-Update per MSI aus einem Release, CI-Bau, ISO-Gesamtlauf im Datenordner |
+| MSI-Installation (ab 0.6.0) | Unter Windows 11 (ARM64, x64-MSI per Emulation) mit WiX 5.0.2 gebaut, `wix msi validate` nur mit den erwarteten Warnungen ICE61 (gleiche Version ersetzt frühere) und ICE69 (Verknüpfung in eigener Komponente); Installation, Startmenü-Eintrag, Rechte des Datenordners (nur SYSTEM und Administratoren, Vererbung getrennt), Upgrade auf eine höhere Version (auch bei geöffnetem Programm, das dabei weiterläuft), Downgrade-Sperre und Deinstallation samt Datenordner geprüft; ein vorab von einem Benutzer angelegter oder umgeleiteter Datenordner wird abgelehnt und bei der Deinstallation nicht angefasst. ISO-Gesamtlauf im Datenordner (Standard-Arbeitsordner) fehlerfrei, Ergebnis wie oben; CI-Bau des MSI samt `wix msi validate` erfolgreich. Noch nicht getestet: Programm-Update per MSI aus einem Release |
 | Noch offen | Windows-Installation von einer erzeugten ISO bis zum Desktop; Lauf auf x64-Hardware; Darstellung bei Skalierung über 100 %; Programm-Update per MSI (siehe oben) |
 
 ## Quellen
@@ -398,6 +434,10 @@ Release-Seite.
   abgerufen 11.12.2026
 - Microsoft Learn: `SetNamedSecurityInfoW`, `ConvertStringSecurityDescriptorToSecurityDescriptorW`, Security
   Descriptor String Format, `msiexec`-Befehlszeile und Rückgabewerte (0, 3010)
+- Microsoft Learn: [Exclusions in Microsoft Defender Antivirus](https://learn.microsoft.com/en-us/defender-endpoint/microsoft-defender-antivirus-exclusions-overview),
+  Abschnitt zu kontextbezogenen Ausnahmen (Syntax `\:{PathType:folder,Process:"…"}`, Plattform ab 4.18.2205.7,
+  Unterordner eingeschlossen, keine Anzeige in „Windows-Sicherheit“; Stand der Seite 05.12.2026, abgerufen 18.12.2026)
+- Microsoft Defender: `New-MpPerformanceRecording` / `Get-MpPerformanceReport` (Messung der Prüfzeit, eigene Messung 18.12.2026)
 
 ## Lizenz und Hinweise
 
