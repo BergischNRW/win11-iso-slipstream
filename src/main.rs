@@ -26,7 +26,9 @@ mod download;
 mod gui;
 mod iso;
 mod job;
+mod paths;
 mod secureboot;
+mod store;
 mod system;
 mod update;
 
@@ -41,9 +43,9 @@ fn main() -> ExitCode {
         Some("search") => cli_search(&args[1..]),
         // interner Hilfsprozess für die DISM API (siehe dismapi.rs)
         Some(dismapi::HELPER_CMD) => return dismapi::helper_main(&args[1..]),
-        Some("--no-update-check") if args.len() == 1 => gui::run(false),
+        Some("--no-update-check") if args.len() == 1 => gui_start(false),
         Some(other) => Err(anyhow::anyhow!("Unbekannter Befehl: {other}")),
-        None => gui::run(true),
+        None => gui_start(true),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -52,6 +54,27 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Startvorbereitung für die Oberfläche (Datenordner prüfen, Update-Speicher aufräumen). Ein Fehler
+/// erscheint als Meldungsfenster, weil die GUI-exe keine Konsole hat.
+fn gui_start(update_check: bool) -> anyhow::Result<()> {
+    match paths::startup(&[]) {
+        Ok(log) => gui::run(update_check, log),
+        Err(e) => {
+            gui::show_error(&format!("{e:#}"));
+            Err(e)
+        }
+    }
+}
+
+/// Startvorbereitung für `run` und `search` – dieselbe wie in der Oberfläche. `in_use`: die
+/// Update-Dateien des Auftrags; sie gelten vor dem Aufräumen des Update-Speichers als genutzt.
+fn cli_startup(in_use: &[PathBuf]) -> anyhow::Result<()> {
+    for l in paths::startup(in_use)? {
+        println!("{l}");
+    }
+    Ok(())
 }
 
 fn cli_build_iso(args: &[String]) -> anyhow::Result<()> {
@@ -130,12 +153,22 @@ fn cli_run(args: &[String]) -> anyhow::Result<()> {
     if !media_update && (!safe_os.is_empty() || !setup_du.is_empty()) {
         anyhow::bail!("--safe-os und --setup-du erfordern --media-update");
     }
+    // Erst nach der Auswertung: Das Aufräumen des Update-Speichers muss die Dateien des Auftrags
+    // kennen (installiert beim Start, einzelne exe beim Einlesen).
+    let in_use: Vec<PathBuf> = updates
+        .iter()
+        .chain(&safe_os)
+        .chain(&setup_du)
+        .cloned()
+        .collect();
+    cli_startup(&in_use)?;
 
     let analysis = run_job(|tx, cancel| {
         job::spawn_analyze(
             job::AnalyzeConfig {
                 source_iso: source_iso.clone(),
                 work_dir: work_dir.clone(),
+                in_use,
             },
             tx,
             cancel,
@@ -196,11 +229,13 @@ fn cli_search(args: &[String]) -> anyhow::Result<()> {
     let (Some(source_iso), Some(work_dir)) = (iso_path, work) else {
         anyhow::bail!("--iso und --work sind erforderlich");
     };
+    cli_startup(&[])?;
     let (analysis, _) = run_job(|tx, cancel| {
         job::spawn_analyze(
             job::AnalyzeConfig {
                 source_iso,
                 work_dir: work_dir.clone(),
+                in_use: Vec::new(),
             },
             tx,
             cancel,

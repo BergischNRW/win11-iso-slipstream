@@ -1,4 +1,5 @@
-# Baut win11-iso-slipstream bei jedem Push und Pull Request (Formatierung, Tests, Clippy, Windows-.exe).
+# Baut win11-iso-slipstream bei jedem Push und Pull Request (Formatierung, Tests, Clippy, Windows-.exe)
+# und daraus auf einem Windows-Runner das MSI-Paket (WiX 5).
 # Ein Tag v<Version> (z. B. v0.2.0, muss zur Version in Cargo.toml passen) erzeugt zusätzlich ein GitHub-Release.
 # Patch-Versionen (X.Y.Z mit Z > 0) werden als Pre-Release veröffentlicht; das Programm-Update bietet sie nicht an.
 name: Build
@@ -25,6 +26,11 @@ jobs:
   build:
     name: Prüfen und bauen
     runs-on: ubuntu-latest
+    outputs:
+      # Dateiname ohne Endung, z. B. win11-iso-slipstream-v0.6.0-x64
+      name: ${{ steps.dist.outputs.name }}
+      # Version aus Cargo.toml (für das MSI)
+      version: ${{ steps.dist.outputs.version }}
     steps:
       # ab v6.0.3 mit Unterstützung für SHA-256-Repositories
       - uses: actions/checkout@v7
@@ -89,7 +95,10 @@ jobs:
           cp "target/$TARGET/release/win11-iso-slipstream.exe" "dist/$name.exe"
           (cd dist && sha256sum "$name.exe" > "$name.exe.sha256")
           cat "dist/$name.exe.sha256"
+          version=$(cargo metadata --no-deps --format-version 1 \
+            | python3 -c 'import json, sys; print(json.load(sys.stdin)["packages"][0]["version"])')
           echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -97,9 +106,66 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  # MSI-Paket aus der exe des Build-Jobs. WiX läuft nur unter Windows; Version 5.0.2 ist bewusst fest
+  # gewählt. Das MSI ist wie die exe nicht signiert.
+  msi:
+    name: MSI bauen
+    needs: build
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: bash
+    env:
+      NAME: ${{ needs.build.outputs.name }}
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build.outputs.name }}
+          path: exe
+
+      - name: WiX 5 installieren
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          # Ordner der globalen .NET-Tools für diesen und die folgenden Schritte in den Suchpfad
+          cygpath -w "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+          export PATH="$HOME/.dotnet/tools:$PATH"
+          wix extension add -g WixToolset.Util.wixext/5.0.2
+          wix --version
+
+      - name: MSI bauen
+        run: |
+          mkdir -p build dist
+          # Die exe aus dem Build-Job muss zur eigenen Prüfsumme passen
+          (cd exe && sha256sum -c "$NAME.exe.sha256")
+          wix build installer/win11-iso-slipstream.wxs \
+            -arch x64 \
+            -ext WixToolset.Util.wixext \
+            -d "Version=$VERSION" \
+            -d "ExePath=$(cygpath -w "$PWD/exe/$NAME.exe")" \
+            -d "IconPath=$(cygpath -w "$PWD/assets/icon.ico")" \
+            -o "build/$NAME.msi"
+          cp "build/$NAME.msi" dist/
+          # Format fest wie bei der exe aus dem Ubuntu-Job („<hash>  <name>“): sha256sum aus Git
+          # Bash schreibt sonst womöglich den Binärmodus „<hash> *<name>“.
+          (cd dist && h=$(sha256sum < "$NAME.msi" | cut -d' ' -f1) && printf '%s  %s\n' "$h" "$NAME.msi" > "$NAME.msi.sha256")
+          cat "dist/$NAME.msi.sha256"
+
+      # ICE-Prüfung von Windows Installer (Standardregeln aus darice.cub)
+      - name: MSI prüfen
+        run: wix msi validate "build/$NAME.msi"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ needs.build.outputs.name }}-msi
+          path: dist/
+          if-no-files-found: error
+
   release:
     name: GitHub-Release
-    needs: build
+    needs: [build, msi]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

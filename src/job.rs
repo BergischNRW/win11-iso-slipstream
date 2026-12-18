@@ -4,7 +4,9 @@ use crate::catalog::{self, Offer};
 use crate::dism::{self, Edition, ImageInfo, PackageResult};
 use crate::download;
 use crate::iso;
+use crate::paths;
 use crate::secureboot;
+use crate::store;
 use crate::system::{self, human};
 use anyhow::{Context, Result, bail};
 use std::fs::{self, File, OpenOptions};
@@ -48,6 +50,9 @@ pub struct Analysis {
 pub struct AnalyzeConfig {
     pub source_iso: PathBuf,
     pub work_dir: PathBuf,
+    /// Update-Dateien, die der folgende Auftrag verwenden soll: Sie gelten vor dem Aufräumen des
+    /// Update-Speichers als genutzt und werden deshalb nicht gelöscht.
+    pub in_use: Vec<PathBuf>,
 }
 
 pub struct SearchConfig {
@@ -184,12 +189,16 @@ struct WorkDir {
     /// Zwischenablage: WinRE, gesicherte setup.exe, UEFI-Bootdateien 2023
     media: PathBuf,
     updates: PathBuf,
-    /// Heruntergeladene Updates (bleiben über Läufe hinweg erhalten)
+    /// Update-Speicher: heruntergeladene Updates, bleiben über Läufe hinweg erhalten
+    /// (einzelne exe: `<Arbeitsordner>\downloads`, installiert: zentral, siehe `paths::dirs`)
     downloads: PathBuf,
+    /// Hilfsprogramme (aria2)
+    tools: PathBuf,
 }
 
 impl WorkDir {
     fn new(root: &Path) -> WorkDir {
+        let dirs = paths::dirs(root);
         WorkDir {
             root: root.to_path_buf(),
             iso: root.join("iso"),
@@ -198,7 +207,8 @@ impl WorkDir {
             mount_boot: root.join("mount-boot"),
             media: root.join("medien"),
             updates: root.join("updates"),
-            downloads: root.join("downloads"),
+            downloads: dirs.store,
+            tools: dirs.tools,
         }
     }
 }
@@ -225,6 +235,16 @@ fn analyze(ctx: &JobCtx, cfg: &AnalyzeConfig) -> Result<String> {
     let work = WorkDir::new(&cfg.work_dir);
     prepare_work_dir(ctx, &work, &cfg.source_iso)?;
     ctx.open_log(&work.root.join("protokoll.log"));
+    // Update-Speicher aufräumen, solange noch nichts geladen wird (einzelne exe: der Speicher
+    // hängt am Arbeitsordner und ist erst hier bekannt; installiert zusätzlich beim Start).
+    // Zuerst die ausgewählten Dateien als genutzt vermerken – sonst verschwände eine lange nicht
+    // genutzte Datei vor ihrer Verwendung.
+    for l in store::touch_all(&work.downloads, &cfg.in_use) {
+        ctx.log(l);
+    }
+    for l in store::expire(&work.downloads, store::today()) {
+        ctx.log(l);
+    }
     ctx.log(format!("Quell-ISO: {}", cfg.source_iso.display()));
 
     let label = iso::read_volume_label(&cfg.source_iso)?;
@@ -371,7 +391,7 @@ fn check_work_dir(dir: &Path) -> Result<()> {
             "Der Arbeitsordner {} {why}. Dort kann DISM das Abbild nicht einbinden. Bitte einen Ordner auf \
              einem lokalen Laufwerk außerhalb von OneDrive wählen, z. B. {}",
             dir.display(),
-            system::default_work_dir().display()
+            paths::suggested_work_dir().display()
         );
     }
     Ok(())
@@ -434,7 +454,7 @@ fn search(ctx: &JobCtx, cfg: &SearchConfig) -> Result<String> {
     let offers = catalog::search(
         ctx,
         &cfg.image,
-        &work.downloads.join(".katalog"),
+        &work.downloads.join(store::CATALOG_TMP),
         cfg.media_update,
     )?;
     ctx.check_cancel()?;
@@ -488,33 +508,38 @@ fn download_offers(ctx: &JobCtx, cfg: &DownloadConfig) -> Result<String> {
     for o in &cfg.offers {
         ctx.check_cancel()?;
         ctx.step(format!("Download-Adressen für {} abrufen", o.kb));
-        let files = catalog::files_of(ctx, o, &work.downloads.join(".katalog"))?;
+        let files = catalog::files_of(ctx, o, &work.downloads.join(store::CATALOG_TMP))?;
         for f in &files {
             ctx.log(format!("  {} → {}", o.kb, f.file_name));
         }
         plan.push((o, files));
     }
-    let aria2 = download::ensure_aria2(ctx);
+    let aria2 = download::ensure_aria2(ctx, &work.tools);
     let total: usize = plan.iter().map(|(_, f)| f.len()).sum();
     let mut n = 0;
     for (o, files) in &plan {
-        let mut paths = Vec::new();
+        let mut files_done = Vec::new();
         for f in files {
             ctx.check_cancel()?;
             n += 1;
             ctx.step(format!("Herunterladen {n}/{total} – {}", f.file_name));
-            paths.push(download::fetch_file(
+            let file = download::fetch_file(
                 ctx,
                 f,
                 &work.downloads,
-                aria2.as_deref(),
-            )?);
+                aria2.as_ref().map(download::Aria2::exe),
+            )?;
+            // Download und Wiederverwendung zählen als Nutzung (Aufräumen nach 90 Tagen)
+            if let Err(e) = store::touch(&work.downloads, &f.file_name) {
+                ctx.log(format!("Warnung: {e:#}"));
+            }
+            files_done.push(file);
         }
         // Je fertigem Angebot melden: Bei einem späteren Fehler stehen die fertigen schon in
         // der Liste, und nur dieses Angebot wird in der Oberfläche abgehakt.
         ctx.send(Event::Downloaded {
             offer_id: o.id.clone(),
-            files: paths,
+            files: files_done,
         });
     }
     Ok(format!(
@@ -648,6 +673,12 @@ fn build(ctx: &JobCtx, cfg: &BuildConfig) -> Result<String> {
         system::remove_dir_force(&work.updates)?;
         packages = stage_updates(&cfg.updates, &work.updates, "")?;
         safe_os = stage_updates(&cfg.safe_os, &work.updates, "safeos-")?;
+    }
+    // Updates aus dem Update-Speicher gelten als genutzt (Aufräumen nach 90 Tagen)
+    for u in cfg.updates.iter().chain(&cfg.safe_os).chain(&cfg.setup_du) {
+        if let Err(e) = store::touch_if_inside(&work.downloads, u) {
+            ctx.log(format!("Warnung: {e:#}"));
+        }
     }
     let plan = Plan {
         os_packages: media_target(&packages).into_iter().collect(),
@@ -803,14 +834,19 @@ fn build(ctx: &JobCtx, cfg: &BuildConfig) -> Result<String> {
     ))
 }
 
-/// Kopiert jede Datei in einen eigenen Unterordner `<prefix><Nr>` von `dir`.
+/// Legt jede Datei in einen eigenen Unterordner `<prefix><Nr>` von `dir`: als Hardlink (spart bei
+/// mehreren GB Zeit und Platz), sonst als Kopie. Ein Hardlink geht nur auf demselben Laufwerk –
+/// liegt der Update-Speicher auf einem anderen als der Arbeitsordner, wird kopiert.
 fn stage_updates(files: &[PathBuf], dir: &Path, prefix: &str) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     for (n, u) in files.iter().enumerate() {
         let sub = dir.join(format!("{prefix}{:02}", n + 1));
         fs::create_dir_all(&sub)?;
         let target = sub.join(u.file_name().unwrap());
-        fs::copy(u, &target).with_context(|| format!("Kann {} nicht kopieren", u.display()))?;
+        if fs::hard_link(u, &target).is_err() {
+            let _ = fs::remove_file(&target);
+            fs::copy(u, &target).with_context(|| format!("Kann {} nicht kopieren", u.display()))?;
+        }
         out.push(target);
     }
     Ok(out)
@@ -1508,6 +1544,30 @@ mod tests {
                 .join("efisys.bin")
         );
         assert_eq!(staged_name(BOOT_FILES_2023[0].0), "bootmgfw_EX.efi");
+    }
+
+    #[test]
+    fn updates_are_staged_one_per_folder() {
+        let root = temp_dir("stage");
+        let store = root.join("downloads");
+        fs::create_dir_all(&store).unwrap();
+        let (a, b) = (store.join("a.msu"), store.join("b.cab"));
+        write(&a, b"aaa");
+        write(&b, b"bb");
+        let staged = stage_updates(&[a, b], &root.join("updates"), "safeos-").unwrap();
+        assert_eq!(
+            staged,
+            vec![
+                root.join("updates").join("safeos-01").join("a.msu"),
+                root.join("updates").join("safeos-02").join("b.cab"),
+            ]
+        );
+        assert_eq!(fs::read(&staged[0]).unwrap(), b"aaa");
+        assert_eq!(fs::read(&staged[1]).unwrap(), b"bb");
+        // Bereitstellung löschen lässt den Update-Speicher unberührt (Hardlink oder Kopie)
+        system::remove_dir_force(&root.join("updates")).unwrap();
+        assert_eq!(fs::read(store.join("a.msu")).unwrap(), b"aaa");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

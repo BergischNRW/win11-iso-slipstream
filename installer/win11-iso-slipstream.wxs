@@ -1,0 +1,152 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  MSI-Paket für Win11 ISO Slipstream (WiX Toolset 5, Schema v4).
+
+  Bauen (siehe .github/workflows/build.yml, Job „msi“):
+    wix extension add -g WixToolset.Util.wixext/5.0.2
+    wix build installer/win11-iso-slipstream.wxs -arch x64 -ext WixToolset.Util.wixext
+      -d Version=0.6.0 -d ExePath=<Pfad>\win11-iso-slipstream.exe -o win11-iso-slipstream-v0.6.0-x64.msi
+
+  Installiert die exe nach C:\Program Files\win11-iso-slipstream und trägt InstallDir, Version und
+  DataDir unter HKLM\SOFTWARE\BergischNRW\win11-iso-slipstream ein. Daran erkennt das Programm die
+  Betriebsart „installiert“ (src/paths.rs). Den Datenordner C:\ProgramData\win11-iso-slipstream legt
+  das Programm selbst mit eingeschränkten Rechten an; das MSI entfernt ihn bei der Deinstallation,
+  wenn das Programm ihn geprüft hat (DataDirVerified, siehe unten).
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+
+  <?ifndef Version?>
+    <?error Version fehlt: wix build -d Version=X.Y.Z?>
+  <?endif?>
+  <?ifndef ExePath?>
+    <?error ExePath fehlt: wix build -d ExePath=<Pfad zur exe>?>
+  <?endif?>
+  <!-- Programm-Icon; ohne Angabe relativ zu dieser Datei (assets\icon.ico im Repository) -->
+  <?ifndef IconPath?>
+    <?define IconPath = $(sys.SOURCEFILEDIR)..\assets\icon.ico?>
+  <?endif?>
+
+  <!--
+    UpgradeCode: einmal erzeugt, NIE ÄNDERN. Über ihn erkennt Windows Installer ältere Versionen
+    und ersetzt sie (Major Upgrade). Der ProductCode entsteht bei jedem Bau neu.
+  -->
+  <Package Name="Win11 ISO Slipstream"
+           Manufacturer="BergischNRW"
+           Version="$(var.Version)"
+           UpgradeCode="432A3A4D-309A-4544-8FEF-E1B5C05949C1"
+           Scope="perMachine"
+           Compressed="yes"
+           Language="1031"
+           Codepage="1252">
+
+    <!--
+      Zuerst die alte Version entfernen, dann die neue installieren (afterInstallInitialize):
+      Scheitert die Installation, rollt Windows Installer zurück und die alte Version bleibt.
+      AllowSameVersionUpgrades: Jeder Bau hat einen neuen ProductCode, auch bei gleicher Version
+      (CI-Builds und Release). Ohne die Angabe stünden zwei Produkte gleicher Version nebeneinander
+      unter „Apps“; so ersetzt das spätere das frühere. ICE61 meldet dazu nur eine Warnung.
+    -->
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="Eine neuere Version von [ProductName] ist bereits installiert. Bitte diese zuerst deinstallieren, falls die ältere Version gewünscht ist." />
+
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- Eintrag unter „Apps“ / „Programme und Features“ -->
+    <Icon Id="AppIcon.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/BergischNRW/win11-iso-slipstream" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/BergischNRW/win11-iso-slipstream" />
+    <!-- Keine Dialogreihe: „Ändern“ hätte nichts anzubieten -->
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <!--
+      Datenordner bei der Deinstallation entfernen („remember property“-Muster):
+      1. AppSearch liest den Pfad, den diese Installation unter DataDir eingetragen hat.
+      2. Nur bei einer echten Deinstallation (REMOVE="ALL" ohne UPGRADINGPRODUCTCODE) wird er an
+         DATADIRREMOVE weitergereicht. Bei einem Major Upgrade deinstalliert die neue Version die
+         alte; in deren Sitzung ist UPGRADINGPRODUCTCODE gesetzt, DATADIRREMOVE bleibt leer, und
+         Update-Speicher, Hilfsprogramme und Arbeitsordner bleiben erhalten.
+      3. Zusätzlich muss DataDirVerified = "1" sein. Den Wert schreibt das Programm, nachdem es den
+         Ordner geprüft hat (kein Verknüpfungspunkt, Besitzer SYSTEM oder Administratoren) und die
+         Rechte stimmen; bei einer fehlgeschlagenen Prüfung löscht es ihn (src/paths.rs). Einen
+         Ordner, den ein Benutzer vorab angelegt hat, löscht die Deinstallation so nicht als
+         SYSTEM. Der Schlüssel wird bei Deinstallation und Major Upgrade gelöscht; nach einem
+         Upgrade setzt das Programm den Wert beim nächsten Start neu (bis dahin bleibt der Ordner
+         bei einer Deinstallation stehen).
+      4. util:RemoveFolderEx löscht den Ordner samt Inhalt, wenn DATADIRREMOVE gesetzt ist; bei
+         leerer Property plant es nichts ein. Ein selbst gewählter Arbeitsordner außerhalb bleibt.
+      SetProperty muss vor RemoveFolderEx laufen (das vor CostInitialize eingeplant ist), daher
+      direkt nach AppSearch.
+    -->
+    <Property Id="DATADIRSEARCH" Secure="yes">
+      <RegistrySearch Id="DataDirSearch"
+                      Root="HKLM"
+                      Key="SOFTWARE\BergischNRW\win11-iso-slipstream"
+                      Name="DataDir"
+                      Type="raw"
+                      Bitness="always64" />
+    </Property>
+    <Property Id="DATADIRVERIFIED" Secure="yes">
+      <RegistrySearch Id="DataDirVerifiedSearch"
+                      Root="HKLM"
+                      Key="SOFTWARE\BergischNRW\win11-iso-slipstream"
+                      Name="DataDirVerified"
+                      Type="raw"
+                      Bitness="always64" />
+    </Property>
+    <SetProperty Id="DATADIRREMOVE"
+                 Value="[DATADIRSEARCH]"
+                 After="AppSearch"
+                 Sequence="execute"
+                 Condition="DATADIRSEARCH AND DATADIRVERIFIED=&quot;1&quot; AND REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="win11-iso-slipstream" />
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="Win11 ISO Slipstream" Level="1">
+      <ComponentRef Id="MainExe" />
+      <ComponentRef Id="RegistryEntries" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+
+    <DirectoryRef Id="INSTALLFOLDER">
+      <Component Id="MainExe">
+        <File Id="MainExe" Source="$(var.ExePath)" Name="win11-iso-slipstream.exe" KeyPath="yes" />
+      </Component>
+
+      <!-- Erkennung „installiert“ (InstallDir endet wie [INSTALLFOLDER] mit Backslash) -->
+      <Component Id="RegistryEntries">
+        <RegistryKey Root="HKLM" Key="SOFTWARE\BergischNRW\win11-iso-slipstream" ForceDeleteOnUninstall="yes">
+          <RegistryValue Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+          <RegistryValue Name="Version" Type="string" Value="[ProductVersion]" />
+          <RegistryValue Name="DataDir" Type="string" Value="[CommonAppDataFolder]win11-iso-slipstream\" />
+        </RegistryKey>
+        <util:RemoveFolderEx Id="RemoveDataDir" On="uninstall" Property="DATADIRREMOVE" />
+      </Component>
+    </DirectoryRef>
+
+    <!--
+      Startmenü-Verknüpfung direkt unter „Programme“ (kein eigener Ordner, daher kein RemoveFolder:
+      ProgramMenuFolder gehört nicht dem Paket). Verknüpfungen im Benutzerprofil brauchen laut
+      ICE38/ICE43 einen Registry-Wert unter HKCU als KeyPath.
+    -->
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenuShortcut">
+        <Shortcut Id="StartMenuShortcut"
+                  Name="Win11 ISO Slipstream"
+                  Description="Updates und .NET 3.5 in Windows-11-ISOs integrieren"
+                  Target="[#MainExe]"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\BergischNRW\win11-iso-slipstream"
+                       Name="StartMenuShortcut"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+  </Package>
+</Wix>

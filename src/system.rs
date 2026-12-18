@@ -27,13 +27,33 @@ pub fn ensure_windows() -> Result<()> {
 /// `dism.exe` durchsucht Windows zuerst den Ordner der laufenden exe. Eine dort abgelegte fremde
 /// Datei gleichen Namens würde sonst mit Adminrechten gestartet.
 pub fn system_exe(rel: &str) -> String {
-    let root = std::env::var_os("SystemRoot")
+    system_root()
+        .join("System32")
+        .join(rel)
+        .display()
+        .to_string()
+}
+
+/// `%SystemRoot%`, ersatzweise `C:\Windows`.
+fn system_root() -> PathBuf {
+    std::env::var_os("SystemRoot")
         .filter(|r| !r.is_empty())
-        .map_or_else(
-            || std::path::PathBuf::from(r"C:\Windows"),
-            std::path::PathBuf::from,
-        );
-    root.join("System32").join(rel).display().to_string()
+        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
+}
+
+/// Legt einen neuen, eigenen Ordner unter `%SystemRoot%\Temp` an, den nur SYSTEM und
+/// Administratoren ändern dürfen ([`create_locked_dir`]). Dort können Benutzer zwar eigene
+/// Einträge anlegen, fremde aber weder umbenennen noch löschen; ein vorab angelegter Name wird
+/// übersprungen.
+pub fn private_temp_dir(prefix: &str) -> Result<PathBuf> {
+    let base = system_root().join("Temp");
+    for n in 0..100 {
+        let dir = base.join(format!("{prefix}-{}-{n}", std::process::id()));
+        if create_locked_dir(&dir)? {
+            return Ok(dir);
+        }
+    }
+    bail!("Kein freier Ordnername für {prefix} in {}", base.display())
 }
 
 /// PowerShell 5.1 (Bestandteil von Windows).
@@ -245,6 +265,825 @@ pub fn accent_palette() -> Option<[[u8; 4]; 8]> {
 #[cfg(not(windows))]
 pub fn accent_palette() -> Option<[[u8; 4]; 8]> {
     None
+}
+
+/// Liest einen Wert unter `HKEY_LOCAL_MACHINE` (64-Bit-Ansicht) in `buf`; liefert die Länge in Bytes.
+#[cfg(windows)]
+fn reg_get_hklm(subkey: &str, value: &str, flags: u32, buf: &mut [u8]) -> Option<usize> {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            key: isize,
+            subkey: *const u16,
+            value: *const u16,
+            flags: u32,
+            kind: *mut u32,
+            data: *mut u8,
+            size: *mut u32,
+        ) -> i32;
+    }
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002_u32 as i32 as isize;
+    const RRF_SUBKEY_WOW6464KEY: u32 = 0x0001_0000;
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (subkey, value) = (wide(subkey), wide(value));
+    let mut size = u32::try_from(buf.len()).ok()?;
+    // SAFETY: nullterminierte Namen, Puffergröße in `size`
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            flags | RRF_SUBKEY_WOW6464KEY,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr(),
+            &mut size,
+        )
+    };
+    (rc == 0).then_some(size as usize)
+}
+
+/// Zeichenkette (REG_SZ) unter `HKEY_LOCAL_MACHINE\<subkey>`; `None`, wenn sie fehlt.
+#[cfg(windows)]
+pub fn reg_string_hklm(subkey: &str, value: &str) -> Option<String> {
+    const RRF_RT_REG_SZ: u32 = 0x2;
+    let mut buf = vec![0u8; 8192];
+    let len = reg_get_hklm(subkey, value, RRF_RT_REG_SZ, &mut buf)?;
+    let wide: Vec<u16> = buf[..len.min(buf.len())]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .take_while(|&c| c != 0)
+        .collect();
+    String::from_utf16(&wide).ok()
+}
+
+#[cfg(not(windows))]
+pub fn reg_string_hklm(_subkey: &str, _value: &str) -> Option<String> {
+    None
+}
+
+/// DWORD unter `HKEY_LOCAL_MACHINE\<subkey>`; `None`, wenn er fehlt.
+#[cfg(windows)]
+pub fn reg_dword_hklm(subkey: &str, value: &str) -> Option<u32> {
+    const RRF_RT_REG_DWORD: u32 = 0x10;
+    let mut buf = [0u8; 4];
+    let len = reg_get_hklm(subkey, value, RRF_RT_REG_DWORD, &mut buf)?;
+    (len == 4).then(|| u32::from_le_bytes(buf))
+}
+
+#[cfg(not(windows))]
+pub fn reg_dword_hklm(_subkey: &str, _value: &str) -> Option<u32> {
+    None
+}
+
+/// Schreibt eine Zeichenkette (REG_SZ) unter `HKEY_LOCAL_MACHINE\<subkey>` (64-Bit-Ansicht, die
+/// exe ist x64).
+#[cfg(windows)]
+pub fn reg_set_string_hklm(subkey: &str, value: &str, data: &str) -> Result<()> {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegSetKeyValueW(
+            key: isize,
+            subkey: *const u16,
+            value: *const u16,
+            kind: u32,
+            data: *const u8,
+            size: u32,
+        ) -> i32;
+    }
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002_u32 as i32 as isize;
+    const REG_SZ: u32 = 1;
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (key, name, text) = (wide(subkey), wide(value), wide(data));
+    // SAFETY: nullterminierte Namen; Daten samt Nullzeichen, Größe in Bytes
+    let rc = unsafe {
+        RegSetKeyValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            name.as_ptr(),
+            REG_SZ,
+            text.as_ptr().cast(),
+            (text.len() * 2) as u32,
+        )
+    };
+    if rc != 0 {
+        bail!(
+            "Registry-Wert HKLM\\{subkey}\\{value} nicht schreibbar: {}",
+            std::io::Error::from_raw_os_error(rc)
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn reg_set_string_hklm(_subkey: &str, _value: &str, _data: &str) -> Result<()> {
+    bail!("Registry nur unter Windows")
+}
+
+/// Löscht einen Wert unter `HKEY_LOCAL_MACHINE\<subkey>`; fehlt er, ist das kein Fehler.
+#[cfg(windows)]
+pub fn reg_delete_value_hklm(subkey: &str, value: &str) -> Result<()> {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegDeleteKeyValueW(key: isize, subkey: *const u16, value: *const u16) -> i32;
+    }
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002_u32 as i32 as isize;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (key, name) = (wide(subkey), wide(value));
+    // SAFETY: nullterminierte Namen
+    let rc = unsafe { RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr()) };
+    if rc != 0 && rc != ERROR_FILE_NOT_FOUND {
+        bail!(
+            "Registry-Wert HKLM\\{subkey}\\{value} nicht löschbar: {}",
+            std::io::Error::from_raw_os_error(rc)
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn reg_delete_value_hklm(_subkey: &str, _value: &str) -> Result<()> {
+    Ok(())
+}
+
+/// `C:\ProgramData` über den bekannten Ordner `FOLDERID_ProgramData` (nicht über die
+/// Umgebungsvariable, die ein Benutzer für sich umsetzen kann); ersatzweise `%ProgramData%`,
+/// zuletzt `C:\ProgramData`.
+#[cfg(windows)]
+pub fn program_data_dir() -> PathBuf {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStringExt;
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHGetKnownFolderPath(
+            id: *const Guid,
+            flags: u32,
+            token: isize,
+            path: *mut *mut u16,
+        ) -> i32;
+    }
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoTaskMemFree(mem: *mut c_void);
+    }
+    // {62AB5D82-FDC1-4DC3-A9DD-070D1D495D97}
+    const FOLDERID_PROGRAM_DATA: Guid = Guid {
+        data1: 0x62AB_5D82,
+        data2: 0xFDC1,
+        data3: 0x4DC3,
+        data4: [0xA9, 0xDD, 0x07, 0x0D, 0x1D, 0x49, 0x5D, 0x97],
+    };
+    let mut p: *mut u16 = std::ptr::null_mut();
+    // SAFETY: gültige GUID, Ergebnis wird mit CoTaskMemFree freigegeben (laut Doku auch bei Fehler)
+    let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_PROGRAM_DATA, 0, 0, &mut p) };
+    let known = if hr >= 0 && !p.is_null() {
+        // SAFETY: nullterminierte Zeichenkette von SHGetKnownFolderPath
+        let len = (0..).take_while(|&i| unsafe { *p.add(i) } != 0).count();
+        // SAFETY: `len` Zeichen vor dem Nullzeichen
+        let s = unsafe { std::slice::from_raw_parts(p, len) };
+        Some(PathBuf::from(std::ffi::OsString::from_wide(s)))
+    } else {
+        None
+    };
+    // SAFETY: von SHGetKnownFolderPath angelegter Speicher (oder null)
+    unsafe { CoTaskMemFree(p.cast()) };
+    known
+        .filter(|k| !k.as_os_str().is_empty())
+        .or_else(|| {
+            std::env::var_os("ProgramData")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+}
+
+#[cfg(not(windows))]
+pub fn program_data_dir() -> PathBuf {
+    std::env::var_os("ProgramData")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from)
+}
+
+/// Rechte des Datenordners: Besitzer Administratoren, Vollzugriff nur für SYSTEM und
+/// Administratoren, Vererbung von `C:\ProgramData` getrennt (`P`), an Unterordner und Dateien
+/// weitergegeben (`OICI`). Gilt auch für Unterordner, die das Programm anlegt oder zurücksetzt.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const DATA_DIR_SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+
+/// Rechte einer Datei im Datenordner, wenn sie zurückgesetzt werden muss (wie [`DATA_DIR_SDDL`],
+/// ohne Vererbung).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const DATA_FILE_SDDL: &str = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)";
+
+/// Besitzer, die ein vorhandener Datenordner haben darf: SYSTEM (S-1-5-18) oder
+/// Administratoren (S-1-5-32-544).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn trusted_owner(sid: &str) -> bool {
+    matches!(sid, "S-1-5-18" | "S-1-5-32-544")
+}
+
+/// Eintrag einer DACL, soweit ihn [`dacl_locked`] braucht.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Debug)]
+pub struct Ace {
+    /// `ACCESS_ALLOWED_ACE_TYPE` = 0, `ACCESS_DENIED_ACE_TYPE` = 1, alles andere zählt als fremd
+    pub kind: u8,
+    /// `OBJECT_INHERIT_ACE` 0x1, `CONTAINER_INHERIT_ACE` 0x2, `INHERIT_ONLY_ACE` 0x8, …
+    pub flags: u8,
+    pub mask: u32,
+    /// SID als Text (`S-1-5-18`); leer, wenn nicht lesbar
+    pub sid: String,
+}
+
+/// Ist die DACL so eng wie die des Datenordners? Erlauben dürfen nur SYSTEM und Administratoren
+/// (Verweigern ist immer unkritisch), und beide brauchen Vollzugriff auf das Objekt selbst, bei
+/// Ordnern auch vererbt an Unterordner und Dateien. Ob die Einträge geerbt oder eigene sind, spielt
+/// keine Rolle.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn dacl_locked(aces: &[Ace], is_dir: bool) -> bool {
+    const ALLOWED: u8 = 0;
+    const DENIED: u8 = 1;
+    const OBJECT_CONTAINER_INHERIT: u8 = 0x3;
+    const INHERIT_ONLY: u8 = 0x8;
+    const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    let only_trusted = aces
+        .iter()
+        .all(|a| a.kind == DENIED || (a.kind == ALLOWED && trusted_owner(&a.sid)));
+    let full = |sid: &str| {
+        aces.iter().any(|a| {
+            a.kind == ALLOWED
+                && a.sid == sid
+                && (a.mask & FILE_ALL_ACCESS == FILE_ALL_ACCESS || a.mask & GENERIC_ALL != 0)
+                && a.flags & INHERIT_ONLY == 0
+                && (!is_dir || a.flags & OBJECT_CONTAINER_INHERIT == OBJECT_CONTAINER_INHERIT)
+        })
+    };
+    only_trusted && full("S-1-5-18") && full("S-1-5-32-544")
+}
+
+/// Legt den Datenordner unter `%ProgramData%` sicher an bzw. prüft ihn, dazu die Unterordner
+/// `subdirs` (Name, bei einer Abweichung samt Inhalt zurücksetzen).
+///
+/// Unter `C:\ProgramData` dürfen normale Benutzer Ordner anlegen und bekommen darin Vollzugriff.
+/// Deshalb:
+/// - Fehlende Ordner entstehen mit `CreateDirectoryW` direkt mit den Rechten aus
+///   [`DATA_DIR_SDDL`] (keine Lücke zwischen Anlegen und Rechte-Setzen).
+/// - Vorhandene Ordner werden einmal über ein Handle geöffnet, ohne einem Verknüpfungspunkt zu
+///   folgen und ohne Freigabe zum Löschen; Prüfen und Setzen laufen über dieses Handle. So lässt
+///   sich der Eintrag dazwischen nicht gegen eine Junction tauschen.
+/// - Ein Verknüpfungspunkt (Junction, symbolische Verknüpfung) oder ein Besitzer außer SYSTEM und
+///   Administratoren führt zum Abbruch – der Ordner wird nicht benutzt.
+/// - Besitzer und Rechte werden nur gesetzt, wenn sie abweichen (kein Durchlauf des ganzen Baums bei
+///   jedem Start). Weicht der Datenordner ab, werden alle Unterordner zurückgesetzt, weil das Setzen
+///   über ein Handle die Rechte nicht an vorhandene Unterobjekte weitergibt; mit `true` in
+///   `subdirs` samt Inhalt. Der Arbeitsordner (`false`) wird nur selbst zurückgesetzt, weil darin
+///   ein eingebundenes Abbild liegen kann. Dateien mit mehreren Namen (harte Verknüpfungen) werden
+///   dabei nicht verändert, nur ihr Name im Datenordner wird entfernt.
+///
+/// Liefert Protokollzeilen (Rücksetzungen); ohne Abweichung ist die Liste leer.
+#[cfg(windows)]
+pub fn secure_data_dir(dir: &Path, subdirs: &[(&str, bool)]) -> Result<Vec<String>> {
+    let mut log = Vec::new();
+    acl::secure_data_dir(dir, subdirs, &mut log)?;
+    Ok(log)
+}
+
+#[cfg(not(windows))]
+pub fn secure_data_dir(_dir: &Path, _subdirs: &[(&str, bool)]) -> Result<Vec<String>> {
+    bail!("Der Datenordner unter ProgramData wird nur unter Windows genutzt")
+}
+
+/// Legt `dir` mit den Rechten aus [`DATA_DIR_SDDL`] an (nur SYSTEM und Administratoren).
+/// `Ok(false)`: Den Eintrag gibt es schon – er ist dann nicht von diesem Aufruf und muss als fremd
+/// gelten.
+#[cfg(windows)]
+pub fn create_locked_dir(dir: &Path) -> Result<bool> {
+    acl::create_locked_dir(dir)
+}
+
+#[cfg(not(windows))]
+pub fn create_locked_dir(dir: &Path) -> Result<bool> {
+    match fs::create_dir(dir) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("Kann {} nicht anlegen", dir.display())),
+    }
+}
+
+/// Rechte und Besitzer über Handles (nur Windows), siehe [`secure_data_dir`].
+#[cfg(windows)]
+mod acl {
+    use super::{Ace, DATA_DIR_SDDL, DATA_FILE_SDDL, dacl_locked, trusted_owner};
+    use anyhow::{Context, Result, bail};
+    use std::ffi::c_void;
+    use std::fs;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::ptr::null_mut;
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        length: u32,
+        descriptor: *mut c_void,
+        inherit: i32,
+    }
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl: *const u16,
+            revision: u32,
+            sd: *mut *mut c_void,
+            size: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            sd: *mut c_void,
+            present: *mut i32,
+            dacl: *mut *mut c_void,
+            defaulted: *mut i32,
+        ) -> i32;
+        fn GetSecurityDescriptorOwner(
+            sd: *mut c_void,
+            owner: *mut *mut c_void,
+            defaulted: *mut i32,
+        ) -> i32;
+        fn GetSecurityDescriptorControl(
+            sd: *mut c_void,
+            control: *mut u16,
+            revision: *mut u32,
+        ) -> i32;
+        fn GetSecurityInfo(
+            handle: isize,
+            object_type: u32,
+            info: u32,
+            owner: *mut *mut c_void,
+            group: *mut *mut c_void,
+            dacl: *mut *mut c_void,
+            sacl: *mut *mut c_void,
+            sd: *mut *mut c_void,
+        ) -> u32;
+        fn SetSecurityInfo(
+            handle: isize,
+            object_type: u32,
+            info: u32,
+            owner: *mut c_void,
+            group: *mut c_void,
+            dacl: *mut c_void,
+            sacl: *mut c_void,
+        ) -> u32;
+        fn GetAce(acl: *mut c_void, index: u32, ace: *mut *mut c_void) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, text: *mut *mut u16) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateDirectoryW(path: *const u16, sa: *const SecurityAttributes) -> i32;
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            sa: *const c_void,
+            disposition: u32,
+            flags: u32,
+            template: isize,
+        ) -> isize;
+        /// `info` = BY_HANDLE_FILE_INFORMATION (13 × DWORD)
+        fn GetFileInformationByHandle(handle: isize, info: *mut [u32; 13]) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+        fn LocalFree(mem: *mut c_void) -> *mut c_void;
+    }
+
+    const SDDL_REVISION_1: u32 = 1;
+    const SE_FILE_OBJECT: u32 = 1;
+    const OWNER_SECURITY_INFORMATION: u32 = 0x1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x4;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+    const SE_DACL_PROTECTED: u16 = 0x1000;
+    const ERROR_ALREADY_EXISTS: i32 = 183;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const WRITE_OWNER: u32 = 0x0008_0000;
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_WRITE: u32 = 0x2;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    /// Gibt mit LocalAlloc angelegten Speicher frei (Sicherheitsbeschreibung, SID-Text).
+    struct Local(*mut c_void);
+    impl Drop for Local {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: Speicher stammt von einer Funktion, die LocalFree verlangt
+                unsafe { LocalFree(self.0) };
+            }
+        }
+    }
+
+    /// Offenes Handle, wird beim Verlassen geschlossen.
+    struct Handle(isize);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            // SAFETY: gültiges Handle aus CreateFileW, nur hier geschlossen
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    fn wide(p: &Path) -> Vec<u16> {
+        p.as_os_str().encode_wide().chain(Some(0)).collect()
+    }
+
+    /// Sicherheitsbeschreibung aus SDDL.
+    fn descriptor(sddl: &str) -> Result<Local> {
+        let text: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+        let mut raw = null_mut();
+        // SAFETY: nullterminierte SDDL, Ergebnis wird über `Local` freigegeben
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                text.as_ptr(),
+                SDDL_REVISION_1,
+                &mut raw,
+                null_mut(),
+            )
+        };
+        if ok == 0 {
+            bail!(
+                "Sicherheitsbeschreibung {sddl} nicht erzeugbar: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        Ok(Local(raw))
+    }
+
+    pub fn create_locked_dir(dir: &Path) -> Result<bool> {
+        let sd = descriptor(DATA_DIR_SDDL)?;
+        let sa = SecurityAttributes {
+            length: std::mem::size_of::<SecurityAttributes>() as u32,
+            descriptor: sd.0,
+            inherit: 0,
+        };
+        let path = wide(dir);
+        // SAFETY: nullterminierter Pfad, gültige Sicherheitsattribute
+        if unsafe { CreateDirectoryW(path.as_ptr(), &sa) } != 0 {
+            return Ok(true);
+        }
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() == Some(ERROR_ALREADY_EXISTS) {
+            return Ok(false);
+        }
+        bail!("Kann {} nicht anlegen: {e}", dir.display())
+    }
+
+    /// Öffnet den Eintrag selbst – auch wenn er ein Verknüpfungspunkt ist, ohne ihm zu folgen –
+    /// zum Lesen der Attribute und zum Lesen und Setzen der Rechte. Ohne `FILE_SHARE_DELETE`:
+    /// Solange das Handle offen ist, lässt sich der Eintrag weder umbenennen noch löschen.
+    fn open(path: &Path) -> Result<Handle> {
+        let name = wide(path);
+        // SAFETY: nullterminierter Pfad; keine Sicherheitsattribute, keine Vorlage
+        let h = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                0,
+            )
+        };
+        if h == INVALID_HANDLE_VALUE || h == 0 {
+            bail!(
+                "Kann {} nicht zur Prüfung öffnen: {}. Bitte den Eintrag von einem Administrator \
+                 prüfen und gegebenenfalls löschen lassen.",
+                path.display(),
+                std::io::Error::last_os_error()
+            );
+        }
+        Ok(Handle(h))
+    }
+
+    /// Zustand eines geöffneten Eintrags.
+    struct Object {
+        attrs: u32,
+        links: u32,
+        owner: String,
+        protected: bool,
+        /// `None`: keine DACL oder NULL-DACL (Vollzugriff für alle)
+        aces: Option<Vec<Ace>>,
+    }
+
+    impl Object {
+        fn is_dir(&self) -> bool {
+            self.attrs & FILE_ATTRIBUTE_DIRECTORY != 0
+        }
+        fn is_reparse(&self) -> bool {
+            self.attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        }
+        fn locked(&self) -> bool {
+            self.aces
+                .as_deref()
+                .is_some_and(|a| dacl_locked(a, self.is_dir()))
+        }
+    }
+
+    /// SID als Text (`S-1-5-32-544`); leer, wenn nicht umwandelbar.
+    fn sid_text(sid: *mut c_void) -> String {
+        if sid.is_null() {
+            return String::new();
+        }
+        let mut raw = null_mut();
+        // SAFETY: gültige SID; Text wird über `Local` freigegeben
+        if unsafe { ConvertSidToStringSidW(sid, &mut raw) } == 0 {
+            return String::new();
+        }
+        let text = Local(raw.cast());
+        let p = text.0.cast::<u16>();
+        // SAFETY: nullterminierte Zeichenkette von ConvertSidToStringSidW
+        let len = (0..).take_while(|&i| unsafe { *p.add(i) } != 0).count();
+        // SAFETY: `len` Zeichen vor dem Nullzeichen
+        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, len) })
+    }
+
+    /// Einträge einer DACL (ACL-Kopf: AceCount ab Byte 4; ACE: Typ, Flags, Größe, Maske ab
+    /// Byte 4, SID ab Byte 8 bei den Typen 0 und 1).
+    ///
+    /// # Safety
+    /// `acl` zeigt auf eine gültige ACL.
+    unsafe fn read_aces(acl: *mut c_void) -> Vec<Ace> {
+        // SAFETY: ACL-Kopf ist 8 Bytes lang
+        let count = unsafe { acl.cast::<u8>().add(4).cast::<u16>().read_unaligned() };
+        (0..u32::from(count))
+            .map(|i| {
+                let mut ace = null_mut();
+                // SAFETY: gültige ACL, Index kleiner AceCount
+                if unsafe { GetAce(acl, i, &mut ace) } == 0 || ace.is_null() {
+                    // Nicht lesbar: zählt als fremder Eintrag
+                    return Ace {
+                        kind: u8::MAX,
+                        flags: 0,
+                        mask: 0,
+                        sid: String::new(),
+                    };
+                }
+                let p = ace.cast::<u8>();
+                // SAFETY: ACE-Kopf (4 Bytes) und Maske (4 Bytes) gehören zu jedem ACE
+                let (kind, flags, mask) =
+                    unsafe { (*p, *p.add(1), p.add(4).cast::<u32>().read_unaligned()) };
+                let sid = if kind <= 1 {
+                    // SAFETY: bei ACCESS_ALLOWED/ACCESS_DENIED folgt die SID ab Byte 8
+                    sid_text(unsafe { p.add(8) }.cast())
+                } else {
+                    String::new()
+                };
+                Ace {
+                    kind,
+                    flags,
+                    mask,
+                    sid,
+                }
+            })
+            .collect()
+    }
+
+    fn inspect(h: &Handle, path: &Path) -> Result<Object> {
+        let mut info = [0u32; 13];
+        // SAFETY: gültiges Handle, Puffer in der Größe von BY_HANDLE_FILE_INFORMATION
+        if unsafe { GetFileInformationByHandle(h.0, &mut info) } == 0 {
+            bail!(
+                "Attribute von {} nicht lesbar: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            );
+        }
+        let (mut owner, mut dacl, mut raw_sd) = (null_mut(), null_mut(), null_mut());
+        // SAFETY: gültiges Handle; Besitzer und DACL zeigen in die Beschreibung, die `Local` freigibt
+        let rc = unsafe {
+            GetSecurityInfo(
+                h.0,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut raw_sd,
+            )
+        };
+        let sd = Local(raw_sd);
+        if rc != 0 {
+            bail!(
+                "Besitzer und Rechte von {} nicht lesbar: {}",
+                path.display(),
+                std::io::Error::from_raw_os_error(rc as i32)
+            );
+        }
+        let (mut control, mut revision) = (0u16, 0u32);
+        // SAFETY: gültige Beschreibung aus GetSecurityInfo
+        let protected = unsafe { GetSecurityDescriptorControl(sd.0, &mut control, &mut revision) }
+            != 0
+            && control & SE_DACL_PROTECTED != 0;
+        let aces = if dacl.is_null() {
+            None
+        } else {
+            // SAFETY: DACL aus der gültigen Beschreibung `sd`
+            Some(unsafe { read_aces(dacl) })
+        };
+        Ok(Object {
+            attrs: info[0],
+            links: info[10],
+            owner: sid_text(owner),
+            protected,
+            aces,
+        })
+    }
+
+    /// Setzt die geschützte DACL aus `sddl`, mit `owner` auch den Besitzer daraus.
+    fn apply(h: &Handle, path: &Path, sddl: &str, owner: bool) -> Result<()> {
+        let sd = descriptor(sddl)?;
+        let (mut present, mut defaulted) = (0i32, 0i32);
+        let (mut dacl, mut new_owner) = (null_mut(), null_mut());
+        // SAFETY: gültige Beschreibung aus der SDDL; Zeiger zeigen in sie hinein
+        let ok = unsafe {
+            GetSecurityDescriptorDacl(sd.0, &mut present, &mut dacl, &mut defaulted) != 0
+                && GetSecurityDescriptorOwner(sd.0, &mut new_owner, &mut defaulted) != 0
+        };
+        if !ok || present == 0 || dacl.is_null() || new_owner.is_null() {
+            bail!(
+                "Sicherheitsbeschreibung für {} unvollständig",
+                path.display()
+            );
+        }
+        let mut info = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+        if owner {
+            info |= OWNER_SECURITY_INFORMATION;
+        }
+        // SAFETY: gültiges Handle mit WRITE_DAC/WRITE_OWNER; Besitzer und DACL aus `sd`
+        let rc = unsafe {
+            SetSecurityInfo(
+                h.0,
+                SE_FILE_OBJECT,
+                info,
+                if owner { new_owner } else { null_mut() },
+                null_mut(),
+                dacl,
+                null_mut(),
+            )
+        };
+        if rc != 0 {
+            bail!(
+                "Rechte von {} lassen sich nicht setzen: {}",
+                path.display(),
+                std::io::Error::from_raw_os_error(rc as i32)
+            );
+        }
+        Ok(())
+    }
+
+    fn untrusted_owner(path: &Path, sid: &str) -> anyhow::Error {
+        let who = if sid.is_empty() { "unbekannt" } else { sid };
+        anyhow::anyhow!(
+            "{} gehört nicht SYSTEM oder den Administratoren (Besitzer: {who}). Der Eintrag könnte \
+             von einem Benutzer vorab angelegt worden sein und wird deshalb nicht benutzt. Bitte \
+             von einem Administrator prüfen und löschen lassen; das Programm legt fehlende Ordner \
+             beim nächsten Start mit passenden Rechten neu an.",
+            path.display()
+        )
+    }
+
+    fn reparse_point(path: &Path) -> anyhow::Error {
+        anyhow::anyhow!(
+            "{} ist ein Verknüpfungspunkt (Junction oder symbolische Verknüpfung) und wird aus \
+             Sicherheitsgründen nicht benutzt. Bitte den Eintrag von einem Administrator prüfen \
+             und entfernen lassen; das Programm legt fehlende Ordner danach neu an.",
+            path.display()
+        )
+    }
+
+    pub fn secure_data_dir(
+        dir: &Path,
+        subdirs: &[(&str, bool)],
+        log: &mut Vec<String>,
+    ) -> Result<()> {
+        if fs::symlink_metadata(dir).is_err() {
+            // Gibt es ihn inzwischen doch (`false`), wird er wie ein vorhandener geprüft.
+            create_locked_dir(dir)
+                .with_context(|| format!("Kann den Datenordner {} nicht anlegen", dir.display()))?;
+        }
+        // Das Handle bleibt bis zum Ende offen: Der Datenordner lässt sich solange nicht tauschen.
+        let h = open(dir)?;
+        let o = inspect(&h, dir)?;
+        if o.is_reparse() {
+            return Err(reparse_point(dir));
+        }
+        if !o.is_dir() {
+            bail!(
+                "{} ist kein Ordner. Bitte die Datei von einem Administrator prüfen und entfernen \
+                 lassen.",
+                dir.display()
+            );
+        }
+        if !trusted_owner(&o.owner) {
+            return Err(untrusted_owner(dir, &o.owner));
+        }
+        let changed = !(o.protected && o.locked());
+        if changed {
+            apply(&h, dir, DATA_DIR_SDDL, true)?;
+            log.push(format!(
+                "Rechte des Datenordners {} waren zu weit und wurden zurückgesetzt (mit Inhalt)",
+                dir.display()
+            ));
+        }
+        for &(name, deep) in subdirs {
+            let sub = dir.join(name);
+            if fs::symlink_metadata(&sub).is_err() {
+                create_locked_dir(&sub)?;
+            }
+            if !secure_entry(&sub, changed, deep, log)? {
+                bail!(
+                    "{} ist kein Ordner. Bitte die Datei von einem Administrator prüfen und \
+                     entfernen lassen.",
+                    sub.display()
+                );
+            }
+        }
+        drop(h);
+        Ok(())
+    }
+
+    /// Prüft einen Eintrag unterhalb des Datenordners und setzt seine Rechte zurück, wenn sie
+    /// abweichen oder `force` gilt; mit `deep` bei Ordnern danach auch den Inhalt. Eine Datei mit
+    /// mehreren Namen (harte Verknüpfung) teilt ihre Rechte mit einem Eintrag an anderer Stelle;
+    /// sie wird dabei nicht verändert, sondern nur ihr Name hier entfernt. Liefert, ob der Eintrag
+    /// ein Ordner ist (`false` auch für einen entfernten Namen).
+    fn secure_entry(path: &Path, force: bool, deep: bool, log: &mut Vec<String>) -> Result<bool> {
+        let h = open(path)?;
+        let o = inspect(&h, path)?;
+        if o.is_reparse() {
+            return Err(reparse_point(path));
+        }
+        if !trusted_owner(&o.owner) {
+            return Err(untrusted_owner(path, &o.owner));
+        }
+        let is_dir = o.is_dir();
+        if o.locked() && !force {
+            return Ok(is_dir);
+        }
+        if !is_dir && o.links > 1 {
+            // Ohne Freigabe zum Löschen hält das Handle den Namen fest – zuerst schließen. Der
+            // Ordner darüber ist schon zurückgesetzt; entfernt wird nur dieser Name.
+            drop(h);
+            fs::remove_file(path).with_context(|| {
+                format!(
+                    "{} ist eine harte Verknüpfung (mehrere Namen) und lässt sich nicht entfernen. \
+                     Bitte die Datei von einem Administrator prüfen und löschen lassen.",
+                    path.display()
+                )
+            })?;
+            log.push(format!(
+                "{} entfernt: harte Verknüpfung in einem Ordner mit zu weiten Rechten",
+                path.display()
+            ));
+            return Ok(false);
+        }
+        apply(
+            &h,
+            path,
+            if is_dir {
+                DATA_DIR_SDDL
+            } else {
+                DATA_FILE_SDDL
+            },
+            false,
+        )?;
+        if !force {
+            log.push(format!(
+                "Rechte von {} waren zu weit und wurden zurückgesetzt{}",
+                path.display(),
+                if is_dir && deep { " (mit Inhalt)" } else { "" }
+            ));
+        }
+        if is_dir && deep {
+            // Das Handle des Ordners bleibt offen, während sein Inhalt geprüft wird.
+            for e in fs::read_dir(path)
+                .with_context(|| format!("Kann {} nicht lesen", path.display()))?
+            {
+                secure_entry(&e?.path(), true, true, log)?;
+            }
+        }
+        Ok(is_dir)
+    }
 }
 
 /// Titelleiste hell oder dunkel (Windows 10 20H1+ / 11, `DWMWA_USE_IMMERSIVE_DARK_MODE`).
@@ -681,13 +1520,36 @@ fn collect_files(
     Ok(())
 }
 
-/// Löscht einen Ordner samt Inhalt, auch wenn Dateien schreibgeschützt sind.
+/// Löscht einen Ordner samt Inhalt, auch wenn Dateien schreibgeschützt sind. Ist `dir` selbst ein
+/// Verknüpfungspunkt (Junction, symbolische Verknüpfung), wird nur die Verknüpfung entfernt – ihr
+/// Ziel bleibt unberührt.
 pub fn remove_dir_force(dir: &Path) -> Result<()> {
-    if !dir.exists() {
-        return Ok(());
+    let md = match fs::symlink_metadata(dir) {
+        Ok(md) => md,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("Kann {} nicht lesen", dir.display())),
+    };
+    if is_link(&md) {
+        return fs::remove_dir(dir)
+            .or_else(|_| fs::remove_file(dir))
+            .with_context(|| format!("Kann die Verknüpfung {} nicht löschen", dir.display()));
     }
     clear_readonly(dir)?;
     fs::remove_dir_all(dir).with_context(|| format!("Kann {} nicht löschen", dir.display()))
+}
+
+/// Verknüpfungspunkt (aus `symlink_metadata`): symbolische Verknüpfung, unter Windows jeder
+/// Reparse-Point (auch Junction).
+fn is_link(md: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    md.file_type().is_symlink()
 }
 
 fn clear_readonly(dir: &Path) -> Result<()> {
@@ -919,6 +1781,106 @@ mod tests {
             Some(1.0)
         );
         assert_eq!(parse_percent("Index : 1"), None);
+    }
+
+    #[test]
+    fn data_dir_rights_unchanged() {
+        // Bewusst wörtlich: Änderungen an den Rechten nur mit Prüfung (siehe secure_data_dir).
+        assert_eq!(DATA_DIR_SDDL, "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+        assert!(trusted_owner("S-1-5-18"));
+        assert!(trusted_owner("S-1-5-32-544"));
+        for other in [
+            "",
+            "S-1-5-32-545",
+            "S-1-5-21-1-2-3-1001",
+            "S-1-1-0",
+            "s-1-5-18",
+        ] {
+            assert!(!trusted_owner(other), "{other}");
+        }
+        assert_eq!(DATA_FILE_SDDL, "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)");
+    }
+
+    #[test]
+    fn locked_dacl() {
+        const SY: &str = "S-1-5-18";
+        const BA: &str = "S-1-5-32-544";
+        let ace = |kind, flags, mask, sid: &str| Ace {
+            kind,
+            flags,
+            mask,
+            sid: sid.to_string(),
+        };
+        // wie DATA_DIR_SDDL, eigene oder geerbte Einträge (ID = 0x10)
+        let own = [ace(0, 0x3, 0x1F01FF, SY), ace(0, 0x3, 0x1F01FF, BA)];
+        let inherited = [ace(0, 0x13, 0x1F01FF, SY), ace(0, 0x13, 0x1F01FF, BA)];
+        assert!(dacl_locked(&own, true) && dacl_locked(&inherited, true));
+        // Dateien brauchen keine Vererbung
+        let file = [ace(0, 0x10, 0x1F01FF, SY), ace(0, 0x10, 0x1F01FF, BA)];
+        assert!(dacl_locked(&file, false) && !dacl_locked(&file, true));
+        // Verweigern ist unkritisch
+        let mut deny = own.to_vec();
+        deny.push(ace(1, 0x3, 0x1F01FF, "S-1-1-0"));
+        assert!(dacl_locked(&deny, true));
+        // Benutzer, Ersteller-Besitzer (nur vererbt) oder ein fremder ACE-Typ: nicht eng genug
+        for extra in [
+            ace(0, 0x2, 0x116, "S-1-5-32-545"),
+            ace(0, 0xB, 0x1000_0000, "S-1-3-0"),
+            ace(5, 0x3, 0x1F01FF, ""),
+            ace(u8::MAX, 0, 0, ""),
+        ] {
+            let mut aces = own.to_vec();
+            aces.push(extra.clone());
+            assert!(!dacl_locked(&aces, true), "{extra:?}");
+        }
+        // Es fehlt Vollzugriff für Administratoren bzw. er gilt nur vererbt
+        assert!(!dacl_locked(&own[..1], true));
+        assert!(!dacl_locked(
+            &[own[0].clone(), ace(0, 0xB, 0x1F01FF, BA)],
+            true
+        ));
+        assert!(!dacl_locked(
+            &[own[0].clone(), ace(0, 0x3, 0x1200A9, BA)],
+            true
+        ));
+        // GENERIC_ALL zählt als Vollzugriff
+        assert!(dacl_locked(
+            &[own[0].clone(), ace(0, 0x3, 0x1000_0000, BA)],
+            true
+        ));
+        assert!(!dacl_locked(&[], true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_dir_force_removes_only_the_link() {
+        let root = std::env::temp_dir().join(format!("w11s-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let target = root.join("ziel");
+        fs::create_dir_all(target.join("unter")).unwrap();
+        fs::write(target.join("unter").join("datei"), b"bleibt").unwrap();
+        let mut p = fs::metadata(target.join("unter").join("datei"))
+            .unwrap()
+            .permissions();
+        p.set_readonly(true);
+        fs::set_permissions(target.join("unter").join("datei"), p).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        remove_dir_force(&link).unwrap();
+        assert!(fs::symlink_metadata(&link).is_err());
+        let md = fs::metadata(target.join("unter").join("datei")).unwrap();
+        assert!(
+            md.permissions().readonly(),
+            "Ziel der Verknüpfung verändert"
+        );
+        // fehlender Pfad: nichts zu tun
+        remove_dir_force(&link).unwrap();
+        // echter Ordner samt schreibgeschützter Datei
+        remove_dir_force(&target).unwrap();
+        assert!(!target.exists());
+        assert!(create_locked_dir(&target).unwrap());
+        assert!(!create_locked_dir(&target).unwrap());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

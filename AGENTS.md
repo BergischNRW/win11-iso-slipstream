@@ -31,8 +31,26 @@ Diese Punkte nicht ohne ausdrücklichen Auftrag ändern:
   Build; für die dunkle Titelleiste). Build: embed-manifest, embed-resource. Neue Crates nur mit gutem Grund.
 - Die Oberfläche folgt der **Windows-Einstellung hell/dunkel** (`ThemePreference::System`), ohne eigenen Schalter.
 - **Programm-Update** (`src/update.rs`): Beim Start Abfrage von `releases/latest` (keine Vorabversionen), Angebot im
-  Hinweisbalken, Prüfung per `.sha256` aus demselben Release, Selbsttausch über `<exe>.old`, abschaltbar mit
-  `--no-update-check`. Bewusste Entscheidung: kein Signaturschutz gegen manipulierte Releases (bekanntes Restrisiko).
+  Hinweisbalken, Prüfung per `.sha256` aus demselben Release, abschaltbar mit `--no-update-check` und per Richtlinie
+  `HKLM\SOFTWARE\Policies\BergischNRW\win11-iso-slipstream`, DWORD `DisableSelfUpdate = 1` (dann keine
+  GitHub-Abfrage). Einzelne exe: Selbsttausch über `<exe>.old`. Installiert: MSI nach `…\programm`, unsichtbarer
+  PowerShell-Hilfsprozess wartet auf das Programmende, `msiexec /i … /passive /norestart /l*v …`, bei 0/3010
+  Neustart aus `InstallDir`. Nur ohne laufenden Vorgang. Bewusste Entscheidung: kein Signaturschutz gegen
+  manipulierte Releases (bekanntes Restrisiko).
+- **Zwei Auslieferungsformen, dauerhaft**: MSI (WiX **5.0.2** auf einem Windows-Runner, nicht neuer) und einzelne
+  exe. Betriebsart „installiert“ = Ordner der laufenden exe gleich `InstallDir` aus
+  `HKLM\SOFTWARE\BergischNRW\win11-iso-slipstream` (`src/paths.rs`). Installiert liegt alles zentral unter
+  `C:\ProgramData\win11-iso-slipstream` (`tools`, `updates`, `programm`, `arbeit`); ein anderer Arbeitsordner
+  verlegt nur `arbeit`. Einzelne exe: alles im Arbeitsordner (`tools`, `downloads`), nichts unter `%LOCALAPPDATA%`.
+- **Update-Speicher**: Dateien, die 90 Tage nicht genutzt wurden (Index `.zuletzt-genutzt`, sonst Änderungsdatum),
+  werden gelöscht – nie während eines Vorgangs. Knopf „Leeren“ in „Arbeitsordner und Ziel“. Gelöscht werden nur
+  Update-Dateien mit Katalog-Namen, ihre `.aria2`-Reste, der Index und `.katalog` (`src/store.rs`).
+- **Deinstallation** entfernt `C:\ProgramData\win11-iso-slipstream` komplett (`util:RemoveFolderEx`), ein Major
+  Upgrade nicht (Property nur ohne `UPGRADINGPRODUCTCODE` gesetzt). Bedingung zusätzlich: Registry-Wert
+  `DataDirVerified = "1"` unter `HKLM\SOFTWARE\BergischNRW\win11-iso-slipstream`; ihn setzt das Programm nach
+  erfolgreicher Prüfung des Datenordners und löscht ihn, wenn die Prüfung scheitert (`paths::startup`). So löscht
+  die Deinstallation keinen Ordner, den ein Benutzer vorab angelegt hat. Der `UpgradeCode` in
+  `installer/win11-iso-slipstream.wxs` wird nie geändert.
 
 ## Aufbau
 
@@ -46,7 +64,10 @@ Diese Punkte nicht ohne ausdrücklichen Auftrag ändern:
 | `src/system.rs` | Prozess-Runner, PowerShell, Quoting, ISO einbinden, Kopieren |
 | `src/catalog.rs` | Suche im Microsoft Update Catalog (wertet die HTML-Seiten aus, keine offizielle API) |
 | `src/download.rs` | Download per aria2 (Fallback curl), Prüfsummen, erlaubte Hosts |
-| `src/update.rs` | Programm-Update über GitHub-Releases (Prüfen, Laden, SHA-256, Selbsttausch, Neustart) |
+| `src/update.rs` | Programm-Update über GitHub-Releases (Prüfen, Laden, SHA-256, Selbsttausch bzw. MSI über msiexec, Neustart) |
+| `src/paths.rs` | Betriebsart (installiert/einzelne exe), Ordnerwahl, Richtlinie, Startvorbereitung |
+| `src/store.rs` | Update-Speicher: Index der letzten Nutzung, 90-Tage-Aufräumen, Größe, Leeren |
+| `installer/win11-iso-slipstream.wxs` | MSI-Paket (WiX 5, Schema v4): Programmordner, Startmenü, Registry, Deinstallation |
 | `src/iso.rs` | ISO-Writer: ISO 9660 + UDF 1.02 + El Torito (BIOS und UEFI) |
 | `src/secureboot.rs` | Zertifizierungsstelle einer UEFI-Bootdatei aus dem Authenticode-Block (PE32/PE32+, eingebettet in efisys.bin) |
 | `build.rs` | Admin-Manifest und Programm-Icon (`assets/`) |
@@ -86,7 +107,8 @@ anderen Systemen sind nur Kompilieren, Tests und der CLI-Befehl `build-iso` sinn
   - nur Hosts aus `ALLOWED_HOSTS` (Microsoft/Windows Update);
   - Dateinamen nur `[A-Za-z0-9._-]` mit .msu/.cab;
   - SHA-1 aus dem Katalog ist Pflicht;
-  - aria2 wird als ZIP und als aria2c.exe per SHA-256 geprüft, vor jedem Start erneut.
+  - aria2 wird als ZIP und als aria2c.exe per SHA-256 geprüft; gestartet wird nur eine geprüfte Kopie in einem
+    eigenen Ordner unter `%SystemRoot%\Temp` (`download::Aria2`, `system::private_temp_dir`).
 - **Abbrechen:**
   - DISM und das Einbinden der ISO laufen mit `run`/`exec` bzw. `run_helper` und werden nie hart beendet, weil sonst
     Mounts hängen bleiben. Der DISM-Hilfsprozess bekommt bei Abbruch eine Zeile auf stdin und setzt das
@@ -95,6 +117,21 @@ anderen Systemen sind nur Kompilieren, Tests und der CLI-Befehl `build-iso` sinn
     weil das Abbruch-Flag gesetzt bleibt und sie sonst sofort mit abbrechen würden.
   - Downloads, Katalogabruf und Prüfsummen laufen mit `run_killable`/`powershell_killable` und sind abbrechbar.
 - Prozesse starten mit `CREATE_NO_WINDOW`; die exe fordert per Manifest Administratorrechte an.
+- **Datenordner unter `%ProgramData%`** (nur installiert, `system::secure_data_dir`, früh beim Start von GUI und
+  CLI): fehlt er, mit `CreateDirectoryW` direkt mit der SDDL `O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)` anlegen (keine
+  Lücke). Gibt es ihn, darf er kein Reparse-Point sein und muss SYSTEM oder Administratoren gehören, sonst Abbruch
+  mit Meldung. Dasselbe für `tools`, `updates`, `programm`, `arbeit` (fehlende ebenfalls per `CreateDirectoryW`
+  mit SDDL). Prüfen und Setzen nur über ein Handle (`CreateFileW` mit `FILE_FLAG_OPEN_REPARSE_POINT`, ohne
+  `FILE_SHARE_DELETE`, `GetSecurityInfo`/`SetSecurityInfo`), nie über den Pfad (TOCTOU). Besitzer und DACL nur bei
+  einer Abweichung setzen (`system::dacl_locked`), dann alle Unterordner zurücksetzen – `tools`, `updates`,
+  `programm` samt Inhalt, `arbeit` nur selbst (eingebundenes Abbild); harte Verknüpfungen dabei nur entfernen.
+  `install_msi` prüft `programm` vor dem Download erneut. Pfad über `FOLDERID_ProgramData`, nicht über die
+  Umgebungsvariable. SDDL-Konstanten nur mit Prüfung ändern (Test).
+- `system::remove_dir_force` entfernt bei einem Verknüpfungspunkt nur die Verknüpfung und folgt ihr nie.
+- Update-Speicher: Dateien eines Auftrags vor `store::expire` mit `store::touch_all` als genutzt vermerken (CLI:
+  vor `paths::startup`, GUI/Einlesen: `AnalyzeConfig::in_use`).
+- `aria2c.exe` wird vor jedem Auftrag per SHA-256 geprüft, auch im zentralen Ordner, und nur als geprüfte Kopie
+  aus einem eigenen, nur für Administratoren beschreibbaren Ordner gestartet.
 - **Programmsuche:** Windows durchsucht bei `Command::new("name.exe")` zuerst den Ordner der laufenden exe. Deshalb
   Systemprogramme immer über `system::system_exe` bzw. `system::powershell_exe` (voller Pfad in
   `%SystemRoot%\System32`) starten, nie über den bloßen Namen.
@@ -185,8 +222,9 @@ anderen Systemen sind nur Kompilieren, Tests und der CLI-Befehl `build-iso` sinn
 
 1. `version` in `Cargo.toml` erhöhen, `cargo build` (aktualisiert `Cargo.lock`), committen.
 2. Warten, bis die CI auf `main` grün ist.
-3. Annotiertes Tag `vX.Y.Z` setzen und pushen. Die CI prüft Tag gegen `Cargo.toml`, baut ohne Cache und legt das
-   GitHub-Release mit exe und SHA-256-Datei an.
+3. Annotiertes Tag `vX.Y.Z` setzen und pushen. Die CI prüft Tag gegen `Cargo.toml`, baut ohne Cache, baut auf einem
+   Windows-Runner das MSI (WiX 5.0.2, `wix msi validate`) und legt das GitHub-Release mit exe, MSI und je einer
+   SHA-256-Datei an. Das MSI übernimmt die Version aus `Cargo.toml` (nur `X.Y.Z`).
 
 **Versionsregel (Vorgabe des Maintainers):** Patch-Versionen `vX.Y.Z` mit Z > 0 veröffentlicht die CI als
 **Pre-Release**, nur `vX.Y.0` als volles Release. Das Programm-Update fragt `releases/latest` ab und bietet daher nur
@@ -203,3 +241,8 @@ montags Cargo und GitHub Actions; die Rust-Version in `build.yml` wird von Hand 
 - Lauf auf x64-Hardware (bisher Windows 11 ARM64 mit x64-Image)
 - Darstellung bei Skalierung über 100 %
 - Wechsel Hell/Dunkel bei laufendem Programm
+- MSI unter Windows: Installation, Rechte des Datenordners (`icacls`), Programm-Update per MSI (auch bei laufendem
+  Programm), Upgrade, Downgrade-Sperre, Deinstallation samt `C:\ProgramData\win11-iso-slipstream` (auch: Ordner
+  von einem Benutzer vorab angelegt, Unterordner während der Deinstallation durch eine Junction ersetzt – dann darf
+  nichts außerhalb gelöscht werden), Rücksetzung zu weiter Rechte samt Inhalt, Richtlinie
+  `DisableSelfUpdate`; x64-MSI auf Windows on ARM

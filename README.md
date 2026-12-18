@@ -23,12 +23,56 @@ Die Schritte entsprechen den Befehlen aus
 [woshub.com – Add Updates into Windows Image](https://woshub.com/add-updates-into-windows-image/),
 hier automatisiert und mit grafischer Oberfläche.
 
-## Download
+## Download und Installation
 
-Fertige Programmdatei (`win11-iso-slipstream-vX.Y.Z-x64.exe`, mit SHA-256-Prüfsumme) unter
-[Releases](https://github.com/BergischNRW/win11-iso-slipstream/releases). Die Datei ist nicht signiert, daher kann
-Windows SmartScreen beim ersten Start warnen. Prüfsumme kontrollieren:
-`Get-FileHash .\win11-iso-slipstream-vX.Y.Z-x64.exe -Algorithm SHA256`
+Unter [Releases](https://github.com/BergischNRW/win11-iso-slipstream/releases) gibt es das Programm in zwei Formen,
+jeweils mit SHA-256-Prüfsumme (`.sha256`):
+
+| Datei | Form |
+|---|---|
+| `win11-iso-slipstream-vX.Y.Z-x64.msi` | **Installation** nach `C:\Program Files\win11-iso-slipstream`, Eintrag im Startmenü und unter „Apps“. Für feste Arbeitsplätze und die Verteilung per Softwareverteilung (`msiexec /i <Datei> /qn /norestart`). |
+| `win11-iso-slipstream-vX.Y.Z-x64.exe` | **Einzelne exe** ohne Installation, z. B. vom USB-Stick oder für einen schnellen Test. |
+
+Beide Formen lassen sich nebeneinander nutzen und stören sich nicht. Weder das MSI noch die exe sind signiert, daher
+kann Windows SmartScreen beim Öffnen einer aus dem Internet geladenen Datei warnen. Prüfsumme kontrollieren:
+`Get-FileHash .\win11-iso-slipstream-vX.Y.Z-x64.msi -Algorithm SHA256`
+
+**Ordner**
+
+| | Installiert (MSI) | Einzelne exe |
+|---|---|---|
+| Programm | `C:\Program Files\win11-iso-slipstream` | wo die exe liegt |
+| Hilfsprogramme (aria2) | `C:\ProgramData\win11-iso-slipstream\tools` | `<Arbeitsordner>\tools` |
+| Update-Speicher (geladene .msu/.cab) | `C:\ProgramData\win11-iso-slipstream\updates` | `<Arbeitsordner>\downloads` |
+| Programm-Updates (MSI, Prüfsumme, msiexec-Protokoll) | `C:\ProgramData\win11-iso-slipstream\programm` | – (die exe ersetzt sich selbst) |
+| Standard-Arbeitsordner | `C:\ProgramData\win11-iso-slipstream\arbeit` | neben der Quell-ISO (`ISO-Arbeitsordner`) |
+
+Das Programm erkennt die Installation am Registry-Wert `InstallDir` unter
+`HKLM\SOFTWARE\BergischNRW\win11-iso-slipstream`, den das MSI schreibt: Läuft die exe aus genau diesem Ordner, gilt
+die linke Spalte. Der Arbeitsordner lässt sich in beiden Formen ändern; installiert bleiben Hilfsprogramme und
+Update-Speicher trotzdem zentral unter `C:\ProgramData\win11-iso-slipstream`. Bis Version 0.5 lag aria2 unter
+`%LOCALAPPDATA%\win11-iso-slipstream\tools`; diesen Ordner löscht das Programm beim Start einmalig.
+
+**Rechte**: Unter `C:\ProgramData` dürfen auch normale Benutzer Ordner anlegen. Das installierte Programm legt
+`C:\ProgramData\win11-iso-slipstream` deshalb beim Start selbst an, und zwar direkt mit eingeschränkten Rechten:
+Besitzer Administratoren, Vollzugriff nur für SYSTEM und Administratoren, keine Vererbung von `C:\ProgramData`
+(SDDL `O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`). Gibt es den Ordner schon, prüft es ihn: Ist er eine Junction oder
+symbolische Verknüpfung oder gehört er weder SYSTEM noch den Administratoren, bricht das Programm mit einer Meldung
+ab und benutzt ihn nicht. Dasselbe gilt für die Unterordner `tools`, `updates`, `programm` und `arbeit`. Geprüft
+und gesetzt wird über ein offenes Handle, sodass sich der Ordner dazwischen nicht austauschen lässt. Weichen
+Besitzer oder Rechte ab, setzt das Programm sie zurück, in `tools`, `updates` und `programm` samt Inhalt; sonst
+bleibt alles unverändert. Bei der einzelnen exe liegen `tools` und `downloads` im Arbeitsordner. `aria2c.exe` wird
+in beiden Formen per SHA-256 geprüft und als ebenfalls geprüfte Kopie aus einem eigenen Ordner unter
+`%SystemRoot%\Temp` gestartet, den nur SYSTEM und Administratoren ändern dürfen.
+
+**Deinstallation** über „Apps“ bzw. `msiexec /x`. Sie entfernt Programm, Startmenü-Eintrag, Registry-Werte und den
+**kompletten Ordner `C:\ProgramData\win11-iso-slipstream`** samt Update-Speicher und Standard-Arbeitsordner – sofern
+das Programm ihn seit der letzten Installation geprüft hat (Registry-Wert `DataDirVerified`, setzt das Programm beim
+Start). Einen Ordner, den ein Benutzer vorab angelegt hat, löscht sie so nicht. Wurde das Programm nach einem
+Update per MSI noch nicht gestartet, bleibt der Ordner bei der Deinstallation stehen. Vorher
+das Programm schließen; es darf kein Image eingebunden sein (sonst lassen sich die Dateien im Mount-Ordner nicht
+löschen – dann zuerst `dism /Cleanup-Mountpoints`). Ein selbst gewählter Arbeitsordner außerhalb bleibt erhalten.
+Bei einem Update auf eine neuere Version (MSI über MSI) bleibt der Ordner bestehen.
 
 ## Voraussetzungen
 
@@ -138,12 +182,27 @@ Segoe Fluent Icons (Windows 10: Segoe MDL2 Assets), im Protokoll Cascadia Mono b
 
 **Programm-Update**
 - Beim Start prüft das Programm im Hintergrund, ob es auf GitHub ein neueres Release gibt. Vorabversionen
-  (Pre-Releases, dazu gehören alle Patch-Versionen X.Y.Z mit Z > 0) werden ignoriert. Wenn ja, erscheint oben ein Hinweis mit „Herunterladen und neu starten“.
-- Das Programm lädt dann die exe und ihre `.sha256` aus dem Release, vergleicht die Prüfsumme, ersetzt sich selbst
-  (die alte Datei wird kurz zu `<Name>.old` und danach gelöscht) und startet die neue Version.
-- Die Prüfsumme stammt aus demselben Release wie die exe. Sie erkennt beschädigte Downloads, schützt aber **nicht**
-  gegen ein manipuliertes Release.
-- Abschalten: Programm mit `--no-update-check` starten, z. B. über eine Verknüpfung.
+  (Pre-Releases, dazu gehören alle Patch-Versionen X.Y.Z mit Z > 0) werden ignoriert. Wenn ja, erscheint oben ein
+  Hinweis. Laden und Installieren ist nur möglich, solange kein Vorgang läuft.
+- **Einzelne exe** („Herunterladen und neu starten“): Das Programm lädt die exe und ihre `.sha256` aus dem Release,
+  vergleicht die Prüfsumme, ersetzt sich selbst (die alte Datei wird kurz zu `<Name>.old` und danach gelöscht) und
+  startet die neue Version.
+- **Installiert** („Herunterladen und installieren“): Das Programm lädt das MSI und seine `.sha256` nach
+  `C:\ProgramData\win11-iso-slipstream\programm` und vergleicht die Prüfsumme. Dann startet es einen unsichtbaren
+  PowerShell-Hilfsprozess und beendet sich. Der Hilfsprozess wartet auf das Programmende, installiert das MSI mit
+  `msiexec /i … /passive /norestart /l*v …` (Fortschrittsanzeige ohne Rückfragen, Protokoll neben dem MSI) und
+  startet bei Erfolg (Code 0 oder 3010) die neue Version.
+- Die Prüfsumme stammt aus demselben Release wie exe bzw. MSI. Sie erkennt beschädigte Downloads, schützt aber
+  **nicht** gegen ein manipuliertes Release.
+- Abschalten für einen Start: Programm mit `--no-update-check` starten, z. B. über eine Verknüpfung.
+- **Abschalten per Richtlinie** (z. B. wenn eine Softwareverteilung die Updates übernimmt): DWORD
+  `DisableSelfUpdate = 1` unter `HKLM\SOFTWARE\Policies\BergischNRW\win11-iso-slipstream`. Dann fragt das Programm
+  GitHub gar nicht ab und vermerkt im Protokoll „Programm-Updates werden zentral verwaltet“. Gilt für MSI und
+  einzelne exe.
+
+  ```text
+  reg add "HKLM\SOFTWARE\Policies\BergischNRW\win11-iso-slipstream" /v DisableSelfUpdate /t REG_DWORD /d 1 /f
+  ```
 
 **Update-Suche**
 - Quelle ist der [Microsoft Update Catalog](https://www.catalog.update.microsoft.com). Er hat keine offizielle
@@ -155,10 +214,22 @@ Segoe Fluent Icons (Windows 10: Segoe MDL2 Assets), im Protokoll Cascadia Mono b
   Suche, gibt es nur eine Warnung. Ist das kumulative Update nicht neuer als der
   Stand der ISO, ist es nicht vorausgewählt. Nötige Checkpoint-Updates (ab 24H2) kommen automatisch mit und stehen
   in der Liste vor dem kumulativen Update.
-- Downloads landen in `<Arbeitsordner>\downloads` und bleiben dort für weitere Läufe. Jede Datei wird per SHA-1
-  gegen die Angabe des Katalogs geprüft; nur `https`-Adressen von Microsoft-Servern werden akzeptiert.
+- Downloads landen im **Update-Speicher** (einzelne exe: `<Arbeitsordner>\downloads`, installiert:
+  `C:\ProgramData\win11-iso-slipstream\updates`) und bleiben dort für weitere Läufe. Liegt eine Datei schon dort
+  und stimmt ihre Prüfsumme, wird sie wiederverwendet. Jede Datei wird per SHA-1 gegen die Angabe des Katalogs
+  geprüft; nur `https`-Adressen von Microsoft-Servern werden akzeptiert.
+- **Update-Speicher aufräumen**: Ein kumulatives Update ist mehrere GB groß, der Speicher wächst also jeden Monat.
+  Die Datei `.zuletzt-genutzt` im Update-Speicher hält je Datei den Tag der letzten Nutzung fest (Download,
+  Wiederverwendung oder Einspielen; Dateien ohne Eintrag zählen mit ihrem Änderungsdatum). Update-Dateien, die seit
+  **90 Tagen** nicht genutzt wurden, löscht das Programm samt `.aria2`-Resten – installiert beim Start, in beiden
+  Formen beim Einlesen einer ISO, nie während eines Vorgangs – und protokolliert das. Dateien, die in der
+  Update-Liste stehen bzw. beim CLI-Befehl `run` angegeben sind, gelten dabei als genutzt und bleiben. Unter „Arbeitsordner und Ziel“
+  zeigt die Zeile „Update-Speicher“ die belegte Größe; „Leeren“ löscht nach einer Rückfrage alle geladenen
+  Update-Dateien (während eines Vorgangs gesperrt). Andere Dateien in diesem Ordner fasst das Programm nicht an.
+- Beim Aktualisieren legt das Tool jede Update-Datei in einen eigenen Ordner unter `<Arbeitsordner>\updates` – als
+  Hardlink, wenn Update-Speicher und Arbeitsordner auf demselben Laufwerk liegen, sonst als Kopie.
 - Für schnelle Downloads lädt das Tool beim ersten Mal [aria2](https://github.com/aria2/aria2) 1.37.0 (GPL-2.0)
-  vom offiziellen GitHub-Release nach `%LOCALAPPDATA%\win11-iso-slipstream\tools`. Die ZIP-Datei und `aria2c.exe`
+  vom offiziellen GitHub-Release in den Ordner für Hilfsprogramme (siehe „Ordner“). Die ZIP-Datei und `aria2c.exe`
   werden per SHA-256 geprüft (Wert identisch mit dem winget-Manifest von Microsoft). aria2 wird nicht mit diesem
   Projekt verteilt. Ist aria2 nicht verfügbar, lädt das Tool mit `curl.exe` aus Windows (eine Verbindung).
 - HTTP-Abrufe laufen über PowerShell bzw. Windows-Komponenten, damit Proxy- und Zertifikatseinstellungen von
@@ -256,13 +327,25 @@ cargo build --release --target x86_64-pc-windows-gnu
 Ergebnis: `target/x86_64-pc-windows-gnu/release/win11-iso-slipstream.exe`. Die Datei ist eigenständig, eine Installation ist nicht nötig.
 Unter Windows selbst genügt `cargo build --release`.
 
+Das MSI-Paket entsteht unter Windows mit [WiX Toolset](https://wixtoolset.org) 5.0.2 aus
+`installer/win11-iso-slipstream.wxs` (.NET SDK nötig):
+
+```text
+dotnet tool install --global wix --version 5.0.2
+wix extension add -g WixToolset.Util.wixext/5.0.2
+wix build installer\win11-iso-slipstream.wxs -arch x64 -ext WixToolset.Util.wixext ^
+    -d Version=0.6.0 -d ExePath=<Pfad>\win11-iso-slipstream.exe -o win11-iso-slipstream-v0.6.0-x64.msi
+wix msi validate win11-iso-slipstream-v0.6.0-x64.msi
+```
+
 Tests: `cargo test`. Dazu gehört ein Rundlauf-Test, der eine ISO schreibt und mit einem eigenen UDF-Leser zurückliest.
 
 ### Automatischer Build auf GitHub
 
 `.github/workflows/build.yml` läuft bei jedem Push auf `main`, bei Pull Requests und von Hand: Formatierung,
 Tests, Clippy (Windows-Ziel, Warnungen = Fehler) und Release-Build mit Rust 1.100.1 und MinGW unter Ubuntu.
-Die .exe samt Prüfsumme liegt danach als Artefakt am Lauf.
+Ein zweiter Job baut daraus auf einem Windows-Runner (`windows-2025`) mit WiX 5.0.2 das MSI und prüft es mit
+`wix msi validate`. exe und MSI samt Prüfsummen liegen danach als Artefakte am Lauf.
 Abhängigkeiten und Build-Ergebnisse werden zwischengespeichert (`actions/cache`, Schlüssel: Rust-Version +
 `Cargo.lock`). Releases über ein Tag bauen ohne Cache von Grund auf neu.
 
@@ -274,7 +357,8 @@ Neue Version veröffentlichen:
 
 1. `version` in `Cargo.toml` erhöhen (z. B. `0.2.0`), `cargo build` ausführen (aktualisiert `Cargo.lock`), committen.
 2. Tag setzen und pushen: `git tag v0.2.0` und `git push origin main v0.2.0`.
-3. Der Workflow prüft, ob Tag und `Cargo.toml` übereinstimmen, baut und legt das Release mit .exe und Prüfsumme an.
+3. Der Workflow prüft, ob Tag und `Cargo.toml` übereinstimmen, baut und legt das Release mit .exe, .msi und
+   Prüfsummen an.
 
 Patch-Versionen (`vX.Y.Z` mit Z > 0, z. B. `v0.3.1`) erscheinen als **Pre-Release**, nur `vX.Y.0` als volles
 Release. Das Programm-Update bietet ausschließlich volle Releases an; Patch-Versionen gibt es nur über die
@@ -289,7 +373,8 @@ Release-Seite.
 | DISM API | derselbe Ablauf über die DISM API (Hilfsprozess, DLL aus dem Windows ADK) fehlerfrei; Ergebnis mit dism.exe gegengeprüft (Build 26300.9974, keine ersetzten Pakete übrig, .NET 3.5 „Enable Pending“); Abbruch beim Einbinden greift, verwaiste Einbindung danach aufgeräumt; `install.esd` lesbar |
 | Oberfläche | Windows 11 (ARM64-VM): Einlesen, Update-Suche und Download, Abbruch und Schließen; helle und dunkle Darstellung |
 | Setup und Wiederherstellung, 2023-Bootdateien | Gesamtlauf unter Windows (26H2, Build 26300.9457, eine Edition) mit kumulativem Update, Safe OS und Setup Dynamic Update fehlerfrei; danach geprüft: boot.wim und WinRE auf dem neuen Stand, `setup.exe` passt zur boot.wim, Bootdateien mit „Windows UEFI CA 2023“. Start in QEMU bis zur Spracheinstellung von Windows Setup: BIOS, UEFI, UEFI mit Secure Boot und 2023-Zertifikat in der Firmware; mit nur 2011 in der Firmware wird die ISO wie erwartet abgewiesen. Echte Hardware: nicht getestet |
-| Noch offen | Windows-Installation von einer erzeugten ISO bis zum Desktop; Lauf auf x64-Hardware; Darstellung bei Skalierung über 100 % |
+| MSI-Installation (ab 0.6.0) | Unter Windows 11 (ARM64, x64-MSI per Emulation) mit WiX 5.0.2 gebaut, `wix msi validate` nur mit den erwarteten Warnungen ICE61 (gleiche Version ersetzt frühere) und ICE69 (Verknüpfung in eigener Komponente); Installation, Startmenü-Eintrag, Rechte des Datenordners (nur SYSTEM und Administratoren, Vererbung getrennt), Upgrade auf eine höhere Version (auch bei geöffnetem Programm, das dabei weiterläuft), Downgrade-Sperre und Deinstallation samt Datenordner geprüft; ein vorab von einem Benutzer angelegter oder umgeleiteter Datenordner wird abgelehnt und bei der Deinstallation nicht angefasst. Noch nicht getestet: Programm-Update per MSI aus einem Release, CI-Bau, ISO-Gesamtlauf im Datenordner |
+| Noch offen | Windows-Installation von einer erzeugten ISO bis zum Desktop; Lauf auf x64-Hardware; Darstellung bei Skalierung über 100 %; Programm-Update per MSI (siehe oben) |
 
 ## Quellen
 
@@ -308,6 +393,11 @@ Release-Seite.
 - ECMA-167 3rd Edition (Volume and File Structure), OSTA UDF 1.02
 - ECMA-119 (ISO 9660), El Torito Bootable CD-ROM Format Specification 1.0
 - Struktur der Original-Microsoft-ISO (Bootkatalog: BIOS 8 Sektoren, UEFI 1 Sektor), selbst ausgelesen
+- WiX Toolset: [Dokumentation](https://docs.firegiant.com/wix/) (u. a. `RemoveFolderEx`, `wix msi validate`) und
+  Quelltext des Tags `v5.0.2` auf [GitHub](https://github.com/wixtoolset/wix) (Unterbefehl `msi validate`),
+  abgerufen 11.12.2026
+- Microsoft Learn: `SetNamedSecurityInfoW`, `ConvertStringSecurityDescriptorToSecurityDescriptorW`, Security
+  Descriptor String Format, `msiexec`-Befehlszeile und Rückgabewerte (0, 3010)
 
 ## Lizenz und Hinweise
 

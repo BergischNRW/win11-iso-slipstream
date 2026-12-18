@@ -6,7 +6,7 @@
 use crate::catalog::RemoteFile;
 use crate::job::JobCtx;
 use crate::system::{self, ps_quote};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -14,8 +14,10 @@ const ARIA2_VERSION: &str = "1.37.0";
 const ARIA2_URL: &str = "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip";
 /// SHA-256 der ZIP-Datei; identisch mit dem winget-Manifest `aria2.aria2` 1.37.0 (x64).
 const ARIA2_SHA256: &str = "67d015301eef0b612191212d564c5bb0a14b5b9c4796b76454276a4d28d9b288";
-/// SHA-256 von aria2c.exe aus dieser ZIP-Datei – wird vor jedem Start geprüft, weil der Ordner unter
-/// %LOCALAPPDATA% auch ohne Administratorrechte beschreibbar ist.
+/// SHA-256 von aria2c.exe aus dieser ZIP-Datei – wird vor jedem Auftrag geprüft, weil der Ordner
+/// `tools` bei der einzelnen exe im Arbeitsordner liegt, den auch Benutzer ohne
+/// Administratorrechte beschreiben können. Gestartet wird nur eine ebenso geprüfte Kopie in einem
+/// eigenen Ordner (siehe [`Aria2`]).
 const ARIA2C_EXE_SHA256: &str = "be2099c214f63a3cb4954b09a0becd6e2e34660b886d4c898d260febfe9d70c2";
 /// Erlaubte Download-Server (Endungen der Hostnamen)
 const ALLOWED_HOSTS: [&str; 3] = [
@@ -24,18 +26,62 @@ const ALLOWED_HOSTS: [&str; 3] = [
     ".download.windowsupdate.com",
 ];
 
-/// Ordner für Hilfsprogramme: %LOCALAPPDATA%\win11-iso-slipstream\tools
-pub fn tools_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("win11-iso-slipstream")
-        .join("tools")
+/// Geprüfte Kopie von aria2c.exe in einem eigenen Ordner unter `%SystemRoot%\Temp`, den nur
+/// SYSTEM und Administratoren ändern dürfen (`system::private_temp_dir`). So lässt sich die Datei
+/// zwischen Prüfung und Start nicht austauschen, und neben ihr liegen keine fremden DLLs – auch
+/// wenn `tools` in einem Arbeitsordner liegt, den Benutzer beschreiben können. Der Ordner wird
+/// beim Verwerfen gelöscht.
+pub struct Aria2 {
+    exe: PathBuf,
+    dir: PathBuf,
 }
 
-/// Liefert den Pfad zu aria2c.exe; lädt aria2 bei Bedarf. `None`, wenn das nicht gelingt.
-pub fn ensure_aria2(ctx: &JobCtx) -> Option<PathBuf> {
-    let dir = tools_dir().join(format!("aria2-{ARIA2_VERSION}"));
+impl Aria2 {
+    pub fn exe(&self) -> &Path {
+        &self.exe
+    }
+}
+
+impl Drop for Aria2 {
+    fn drop(&mut self) {
+        let _ = system::remove_dir_force(&self.dir);
+    }
+}
+
+/// Liefert eine geprüfte, startbereite Kopie von aria2c.exe ([`Aria2`]); lädt aria2 bei Bedarf in
+/// den Ordner `tools` (siehe `paths::dirs`). `None`, wenn das nicht gelingt.
+pub fn ensure_aria2(ctx: &JobCtx, tools: &Path) -> Option<Aria2> {
+    let src = verified_aria2(ctx, tools)?;
+    match private_copy(ctx, &src) {
+        Ok(a) => Some(a),
+        Err(e) => {
+            ctx.log(format!(
+                "Warnung: aria2 nicht nutzbar ({e:#}) – Download mit curl.exe (eine Verbindung)"
+            ));
+            None
+        }
+    }
+}
+
+/// Kopiert aria2c.exe in einen eigenen Ordner und prüft die Kopie.
+fn private_copy(ctx: &JobCtx, src: &Path) -> Result<Aria2> {
+    let dir = system::private_temp_dir("win11-iso-slipstream-aria2")?;
+    // Ab hier löscht `Drop` den Ordner auch bei einem Fehler
+    let aria2 = Aria2 {
+        exe: dir.join("aria2c.exe"),
+        dir,
+    };
+    fs::copy(src, &aria2.exe).with_context(|| format!("Kann {} nicht kopieren", src.display()))?;
+    let h = sha256_of(ctx, &aria2.exe)?;
+    if h != ARIA2C_EXE_SHA256 {
+        bail!("Kopie von aria2c.exe weicht ab (SHA-256 {h})");
+    }
+    Ok(aria2)
+}
+
+/// aria2c.exe im Ordner `tools`, per SHA-256 geprüft; lädt aria2 bei Bedarf.
+fn verified_aria2(ctx: &JobCtx, tools: &Path) -> Option<PathBuf> {
+    let dir = tools.join(format!("aria2-{ARIA2_VERSION}"));
     let exe = dir.join("aria2c.exe");
     if exe.is_file() {
         match sha256_of(ctx, &exe) {

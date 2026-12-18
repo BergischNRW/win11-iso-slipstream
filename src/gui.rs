@@ -3,6 +3,8 @@
 use crate::catalog::{Kind, Offer};
 use crate::dism::{Edition, ImageInfo};
 use crate::job::{self, AnalyzeConfig, BuildConfig, DownloadConfig, Event, SearchConfig};
+use crate::paths;
+use crate::store;
 use crate::system::{self, human};
 use crate::update;
 use eframe::egui::{
@@ -15,8 +17,18 @@ use std::sync::mpsc::{Receiver, channel};
 
 const TITLE: &str = "Win11 ISO Slipstream";
 
-pub fn run(update_check: bool) -> anyhow::Result<()> {
+/// Startet die Oberfläche. `startup_log`: Meldungen der Startvorbereitung (siehe `paths::startup`).
+pub fn run(update_check: bool, startup_log: Vec<String>) -> anyhow::Result<()> {
     update::spawn_cleanup();
+    let mut log = startup_log;
+    // Richtlinie DisableSelfUpdate: GitHub gar nicht erst abfragen
+    let policy = update_check && paths::self_update_disabled();
+    if policy {
+        log.push("Programm-Updates werden zentral verwaltet (Richtlinie DisableSelfUpdate)".into());
+    }
+    let work_dir = paths::default_work_dir()
+        .map(|d| d.display().to_string())
+        .unwrap_or_default();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(format!("{TITLE} {}", update::CURRENT))
@@ -37,12 +49,24 @@ pub fn run(update_check: bool) -> anyhow::Result<()> {
             apply_style(&cc.egui_ctx);
             Ok(Box::new(App {
                 fonts,
-                update_rx: (update_check && cfg!(windows)).then(update::spawn_check),
+                update_rx: (update_check && !policy && cfg!(windows)).then(update::spawn_check),
+                log,
+                work_dir,
                 ..Default::default()
             }))
         }),
     )
     .map_err(|e| anyhow::anyhow!("Oberfläche konnte nicht gestartet werden: {e}"))
+}
+
+/// Fehler vor dem Start der Oberfläche sichtbar melden (die GUI-exe hat keine Konsole).
+pub fn show_error(text: &str) {
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title(TITLE)
+        .set_description(text)
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
 }
 
 const SEMIBOLD: &str = "Semibold";
@@ -738,6 +762,8 @@ struct App {
     /// Programm-Update: Nachrichten des Prüf- bzw. Lade-Threads
     update_rx: Option<Receiver<update::Msg>>,
     update: UpdateState,
+    /// Update-Speicher und seine Größe (neu ermittelt, wenn sich der Ordner ändert oder `None`)
+    store_size: Option<(PathBuf, u64)>,
 }
 
 /// Zustand des Programm-Updates (Hinweisbalken oben im Fenster).
@@ -786,6 +812,7 @@ impl Default for App {
             title_dark: None,
             update_rx: None,
             update: UpdateState::None,
+            store_size: None,
         }
     }
 }
@@ -837,6 +864,18 @@ impl App {
                     }
                     return;
                 }
+                Ok(update::Msg::MsiStarted) => {
+                    // msiexec wartet, bis dieses Programm beendet ist
+                    self.log.push(
+                        "Programm-Update: Installation startet nach dem Beenden, danach startet \
+                         die neue Version"
+                            .into(),
+                    );
+                    self.update = UpdateState::None;
+                    self.close_after_job = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
                 Ok(update::Msg::Failed(e)) => {
                     self.log
                         .push(format!("Programm-Update fehlgeschlagen: {e}"));
@@ -880,6 +919,7 @@ impl App {
                 match self.update.clone() {
                     UpdateState::None => {}
                     UpdateState::Available(v) => {
+                        let msi = update::Package::current() == update::Package::Msi;
                         ui.label(
                             egui::RichText::new(format!(
                                 "Neue Version {v} verfügbar (installiert: {})",
@@ -892,7 +932,11 @@ impl App {
                             let install = ui
                                 .add_enabled(
                                     !busy,
-                                    egui::Button::new("Herunterladen und neu starten"),
+                                    egui::Button::new(if msi {
+                                        "Herunterladen und installieren"
+                                    } else {
+                                        "Herunterladen und neu starten"
+                                    }),
                                 )
                                 .on_disabled_hover_text("Erst nach dem laufenden Vorgang möglich");
                             if install.clicked() {
@@ -907,7 +951,13 @@ impl App {
                         });
                         hint(
                             ui,
-                            "Die Prüfsumme aus dem Release wird kontrolliert. Das Programm ersetzt sich selbst und startet neu.",
+                            if msi {
+                                "Die Prüfsumme aus dem Release wird kontrolliert. Das Programm beendet \
+                                 sich, installiert das neue MSI-Paket und startet neu."
+                            } else {
+                                "Die Prüfsumme aus dem Release wird kontrolliert. Das Programm ersetzt \
+                                 sich selbst und startet neu."
+                            },
                         );
                     }
                     UpdateState::Installing(v) => {
@@ -954,15 +1004,19 @@ impl App {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
         if self.work_dir.is_empty() {
-            // Neben der ISO – außer dort kann DISM nicht einbinden (OneDrive, Netzfreigabe)
+            // Installiert: zentraler Arbeitsordner. Einzelne exe: neben der ISO – außer dort kann
+            // DISM nicht einbinden (OneDrive, Netzfreigabe).
             let next_to_iso = dir.join("ISO-Arbeitsordner");
-            self.work_dir = if system::work_dir_problem(&next_to_iso).is_none() {
-                next_to_iso
-            } else {
-                system::default_work_dir()
-            }
-            .display()
-            .to_string();
+            self.work_dir = paths::default_work_dir()
+                .unwrap_or_else(|| {
+                    if system::work_dir_problem(&next_to_iso).is_none() {
+                        next_to_iso
+                    } else {
+                        system::default_work_dir()
+                    }
+                })
+                .display()
+                .to_string();
         }
         // Ziel-ISO nur neu vorschlagen, wenn sie leer ist oder noch der alte Vorschlag drinsteht
         if self.output_iso.trim().is_empty() || self.output_iso == self.auto_output {
@@ -994,6 +1048,8 @@ impl App {
             let cfg = AnalyzeConfig {
                 source_iso: PathBuf::from(self.source_iso.trim()),
                 work_dir: PathBuf::from(self.work_dir.trim()),
+                // Die Update-Liste bleibt beim Einlesen stehen und darf nicht aufgeräumt werden
+                in_use: self.updates.clone(),
             };
             job::spawn_analyze(cfg, tx, self.cancel.clone(), repaint);
         } else {
@@ -1160,6 +1216,12 @@ impl App {
                 }
                 Event::WorkDirChanged => self.analyzed = false,
                 Event::Finished(r) => {
+                    // Downloads und Aufräumen ändern die Größe des Update-Speichers; vom
+                    // Aufräumen gelöschte Dateien verschwinden aus der Update-Liste
+                    self.store_size = None;
+                    if let Some(dir) = self.store_dir() {
+                        self.forget_missing(&dir);
+                    }
                     // Bei einem Fehler das Protokoll zeigen – dort steht die Ursache
                     if r.is_err() {
                         self.log_open = true;
@@ -1267,7 +1329,7 @@ impl App {
         } else if let Some(why) = system::work_dir_problem(Path::new(self.work_dir.trim())) {
             b.push(format!(
                 "Arbeitsordner {why} – dort kann DISM nicht einbinden. Lokalen Ordner wählen, z. B. {}",
-                system::default_work_dir().display()
+                paths::suggested_work_dir().display()
             ));
         }
         b
@@ -1551,7 +1613,12 @@ impl App {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
-            format!("{} → {out}", self.work_dir.trim())
+            if out.is_empty() {
+                // Installiert ist der Arbeitsordner schon vor der Quell-ISO vorbelegt
+                self.work_dir.trim().to_string()
+            } else {
+                format!("{} → {out}", self.work_dir.trim())
+            }
         };
         let tip = format!(
             "Arbeitsordner: {}\nZiel-ISO: {}",
@@ -1629,6 +1696,7 @@ impl App {
                             .hint_text("wird beim Einlesen übernommen"),
                     );
                 });
+                self.store_row(ui);
                 hint(
                     ui,
                     "Freier Platz im Arbeitsordner: etwa das Dreifache der ISO, mit großen \
@@ -1639,6 +1707,100 @@ impl App {
         if toggled {
             self.target_open = !self.target_open;
         }
+    }
+
+    /// Update-Speicher dieses Laufs: installiert zentral, sonst `<Arbeitsordner>\downloads`
+    /// (`None`, solange kein Arbeitsordner angegeben ist).
+    fn store_dir(&self) -> Option<PathBuf> {
+        let work = self.work_dir.trim();
+        if paths::installed() || !work.is_empty() {
+            Some(paths::dirs(Path::new(work)).store)
+        } else {
+            None
+        }
+    }
+
+    /// Zeile „Update-Speicher: <Größe> [Leeren]“ in der Karte „Arbeitsordner und Ziel“.
+    /// Liegt in der gesperrten Karte, solange ein Vorgang läuft.
+    fn store_row(&mut self, ui: &mut egui::Ui) {
+        let Some(dir) = self.store_dir() else {
+            return;
+        };
+        let size = match &self.store_size {
+            Some((d, s)) if *d == dir => *s,
+            _ => {
+                let s = store::size(&dir);
+                self.store_size = Some((dir.clone(), s));
+                s
+            }
+        };
+        let tip = format!(
+            "{}\nUpdate-Dateien, die {} Tage nicht genutzt wurden, löscht das Programm beim Start \
+             bzw. beim Einlesen.",
+            dir.display(),
+            store::MAX_AGE_DAYS
+        );
+        let mut clear = false;
+        ui.horizontal(|ui| {
+            label_cell(ui, "Update-Speicher");
+            ui.label(human(size)).on_hover_text(&tip);
+            clear = ui
+                .add_enabled(size > 0, egui::Button::new("Leeren"))
+                .on_hover_text("Alle geladenen Update-Dateien löschen")
+                .clicked();
+        });
+        if clear && !self.busy() && !self.updating() && self.confirm_clear(&dir, size) {
+            self.clear_store(&dir);
+        }
+    }
+
+    /// Eine Rückfrage vor dem Leeren (mehrere GB, neu laden dauert).
+    fn confirm_clear(&self, dir: &Path, size: u64) -> bool {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Warning)
+            .set_title(TITLE)
+            .set_description(format!(
+                "Update-Speicher leeren?\n\n{} in {} werden gelöscht. Benötigte Updates lassen \
+                 sich wieder herunterladen.",
+                human(size),
+                dir.display()
+            ))
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show()
+            == rfd::MessageDialogResult::Yes
+    }
+
+    fn clear_store(&mut self, dir: &Path) {
+        match store::clear(dir) {
+            Ok((n, freed)) => self.log.push(format!(
+                "Update-Speicher {} geleert: {n} Datei(en), {} freigegeben",
+                dir.display(),
+                human(freed)
+            )),
+            Err(e) => {
+                self.log
+                    .push(format!("Update-Speicher nicht vollständig geleert: {e:#}"));
+                self.log_open = true;
+            }
+        }
+        self.forget_missing(dir);
+        self.store_size = None;
+    }
+
+    /// Nimmt Dateien aus der Update-Liste (samt Markierung und Gruppe), die im Update-Speicher
+    /// `dir` lagen und dort gelöscht wurden (Leeren, 90-Tage-Aufräumen).
+    fn forget_missing(&mut self, dir: &Path) {
+        let gone: Vec<PathBuf> = self
+            .updates
+            .iter()
+            .filter(|u| u.parent() == Some(dir) && !u.is_file())
+            .cloned()
+            .collect();
+        for p in &gone {
+            self.update_kinds.remove(p);
+            self.update_group.remove(p);
+        }
+        self.updates.retain(|u| !gone.contains(u));
     }
 
     fn section_editions(&mut self, ui: &mut egui::Ui) {
@@ -1992,8 +2154,8 @@ impl App {
                     if any {
                         if resp
                             .on_hover_text(
-                                "Lädt die Dateien in <Arbeitsordner>\\downloads (mit aria2, Prüfsumme \
-                                 wird kontrolliert) und setzt sie in der richtigen Reihenfolge in die Liste",
+                                "Lädt die Dateien in den Update-Speicher (mit aria2, Prüfsumme wird \
+                                 kontrolliert) und setzt sie in der richtigen Reihenfolge in die Liste",
                             )
                             .clicked()
                         {
