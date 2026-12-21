@@ -1386,10 +1386,19 @@ pub fn ps_literal(s: &str) -> String {
 /// den Volume-Pfad (`\\?\Volume{…}\`). War die ISO schon eingebunden, wird ihr Volume genutzt.
 /// Der Rückgabewert `true` heißt: Das Tool hat sie eingebunden und muss sie wieder lösen.
 pub fn mount_iso(ctx: &JobCtx, iso: &Path) -> Result<(PathBuf, bool)> {
+    // Scheitert schon das Einbinden (z. B. ISO auf einer Ordnerfreigabe einer VM, die kein
+    // echtes SMB ist: „Falscher Parameter“), fängt das Skript den Fehler ab und meldet ihn als
+    // eine Zeile – der Ablauf kopiert die ISO dann und braucht keine rohe PowerShell-Meldung.
     let script = format!(
         "$p = {p}\n\
-         $img = Get-DiskImage -ImagePath $p\n\
-         if ($img.Attached) {{ Write-Output 'BEREITS=1' }} else {{ Mount-DiskImage -ImagePath $p -NoDriveLetter | Out-Null }}\n\
+         try {{\n\
+           $img = Get-DiskImage -ImagePath $p\n\
+           if ($img.Attached) {{ Write-Output 'BEREITS=1' }} else {{ Mount-DiskImage -ImagePath $p -NoDriveLetter | Out-Null }}\n\
+         }} catch {{\n\
+           $h = if (\"$($_.FullyQualifiedErrorId)\" -match 'HRESULT (0x[0-9A-Fa-f]{{8}})') {{ $Matches[1] }} else {{ '0x{{0:X8}}' -f $_.Exception.HResult }}\n\
+           Write-Output (\"FEHLER=\" + $_.Exception.Message.Trim().TrimEnd('.') + \" ($h)\")\n\
+           exit 2\n\
+         }}\n\
          $v = $null\n\
          for ($n = 0; $n -lt 40 -and -not $v; $n++) {{\n\
            $v = Get-DiskImage -ImagePath $p | Get-Volume | Select-Object -First 1 -ExpandProperty Path\n\
@@ -1399,20 +1408,35 @@ pub fn mount_iso(ctx: &JobCtx, iso: &Path) -> Result<(PathBuf, bool)> {
          Write-Output \"VOLUME=$v\"\n",
         p = ps_quote(iso)
     );
-    let out = powershell(ctx, &script)?;
-    let volume = out
-        .lines
-        .iter()
-        .find_map(|l| l.trim().strip_prefix("VOLUME=").map(str::to_string));
-    match volume {
-        Some(v) if out.code == 0 && is_volume_path(&v) => {
-            let already = out.lines.iter().any(|l| l.trim() == "BEREITS=1");
+    // Ausgabe nicht zeilenweise protokollieren: die FEHLER-Zeile erscheint als Hinweis des
+    // Ablaufs; alles andere wird unten wie gewohnt protokolliert. stderr bleibt sichtbar.
+    let args = powershell_args(ctx, &script);
+    let out = exec(ctx, &powershell_exe(), &args, false)?;
+    let result = parse_mount_output(&out.lines, out.code);
+    if result.is_ok() || !out.lines.iter().any(|l| l.trim().starts_with("FEHLER=")) {
+        for l in &out.lines {
+            ctx.log(format!("  {}", l.trim()));
+        }
+    }
+    result
+}
+
+/// Wertet die Ausgabe des Einbinde-Skripts aus (siehe [`mount_iso`]).
+fn parse_mount_output(lines: &[String], code: i32) -> Result<(PathBuf, bool)> {
+    let value = |key: &str| {
+        lines
+            .iter()
+            .find_map(|l| l.trim().strip_prefix(key).map(str::to_string))
+    };
+    if let Some(e) = value("FEHLER=") {
+        bail!("Windows kann die ISO nicht einbinden: {e}");
+    }
+    match value("VOLUME=") {
+        Some(v) if code == 0 && is_volume_path(&v) => {
+            let already = lines.iter().any(|l| l.trim() == "BEREITS=1");
             Ok((PathBuf::from(v), !already))
         }
-        _ => bail!(
-            "ISO konnte nicht eingebunden werden (Exit-Code {})",
-            out.code
-        ),
+        _ => bail!("ISO konnte nicht eingebunden werden (Exit-Code {code})"),
     }
 }
 
@@ -1893,5 +1917,28 @@ mod tests {
         assert!(!is_volume_path(
             r"\\?\Volume{86468bbd-f2e6-11f1-a441-b04f28af2dc9}"
         ));
+    }
+
+    #[test]
+    fn mount_output() {
+        let l = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let vol = r"\\?\Volume{86468bbd-f2e6-11f1-a441-b04f28af2dc9}\";
+        let (v, ours) = parse_mount_output(&l(&[&format!("VOLUME={vol}")]), 0).unwrap();
+        assert_eq!(v, PathBuf::from(vol));
+        assert!(ours);
+        let (_, ours) =
+            parse_mount_output(&l(&["BEREITS=1", &format!("VOLUME={vol}")]), 0).unwrap();
+        assert!(!ours);
+        let e = parse_mount_output(&l(&["FEHLER=Falscher Parameter (0x80070057)"]), 2).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "Windows kann die ISO nicht einbinden: Falscher Parameter (0x80070057)"
+        );
+        let e = parse_mount_output(&[], 1).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "ISO konnte nicht eingebunden werden (Exit-Code 1)"
+        );
+        assert!(parse_mount_output(&l(&[&format!("VOLUME={vol}")]), 1).is_err());
     }
 }
